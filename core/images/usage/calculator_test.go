@@ -20,10 +20,13 @@ import (
 	"context"
 	"testing"
 
+	"github.com/containerd/containerd/v2/core/content"
 	"github.com/containerd/containerd/v2/core/images"
 	"github.com/containerd/containerd/v2/core/images/imagetest"
+	"github.com/containerd/containerd/v2/core/snapshots"
 	"github.com/containerd/log/logtest"
 	"github.com/containerd/platforms"
+	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 )
 
@@ -70,7 +73,6 @@ func TestUsageCalculation(t *testing.T) {
 				WithManifestUsage(),
 			},
 		},
-		// TODO: Add test with snapshot
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := logtest.WithT(context.Background(), t)
@@ -96,4 +98,74 @@ func TestUsageCalculation(t *testing.T) {
 		})
 	}
 
+}
+
+type qualifiedReferenceSnapshotter struct {
+	snapshots.Snapshotter
+	key string
+}
+
+func (s *qualifiedReferenceSnapshotter) Usage(_ context.Context, key string) (snapshots.Usage, error) {
+	s.key = key
+	return snapshots.Usage{Size: 10}, nil
+}
+
+func TestUsageCalculationUsesSnapshotReference(t *testing.T) {
+	for _, owner := range []string{"overlayfs", "config", "referrer"} {
+		t.Run(owner, func(t *testing.T) {
+			ctx := context.Background()
+			cs := imagetest.NewContentStore(ctx, t)
+			target := imagetest.SimpleManifest(50)(cs)
+
+			ownerDigest := target.Children[0].Descriptor.Digest
+			snapshotterName := "erofs"
+			key := "dmverity-0123456789"
+			refLabel := "containerd.io/gc.ref.snapshot.erofs/dmverity"
+			switch owner {
+			case "overlayfs":
+				snapshotterName = "overlayfs"
+				key = digest.FromString("plain snapshot").String()
+				refLabel = "containerd.io/gc.ref.snapshot.overlayfs"
+			case "referrer":
+				referrer := cs.JSONObject(ocispec.MediaTypeImageManifest, ocispec.Manifest{
+					MediaType: ocispec.MediaTypeImageManifest,
+					Config:    ocispec.DescriptorEmptyJSON, Subject: &target.Descriptor,
+				})
+				ownerDigest = referrer.Descriptor.Digest
+				refLabel += "-" + digest.FromString(key).Encoded()
+				_, err := cs.Store.Update(ctx, content.Info{
+					Digest: target.Descriptor.Digest,
+					Labels: map[string]string{"containerd.io/gc.ref.content.dmverity": ownerDigest.String()},
+				}, "labels.containerd.io/gc.ref.content.dmverity")
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			_, err := cs.Store.Update(ctx, content.Info{
+				Digest: ownerDigest,
+				Labels: map[string]string{refLabel: key},
+			}, "labels."+refLabel)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			snapshotter := &qualifiedReferenceSnapshotter{}
+			img := images.Image{Name: "snapshot-usage", Target: target.Descriptor}
+			size, err := CalculateImageUsage(ctx, img, cs, WithSnapshotters(func(name string) snapshots.Snapshotter {
+				if name != snapshotterName {
+					t.Errorf("snapshotter lookup received %q, want %q", name, snapshotterName)
+				}
+				return snapshotter
+			}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if snapshotter.key != key {
+				t.Fatalf("snapshot usage used key %q, want %q", snapshotter.key, key)
+			}
+			if expected := imagetest.SizeOfContent(target) + 10; size != expected {
+				t.Fatalf("unexpected usage: %d, expected %d", size, expected)
+			}
+		})
+	}
 }
