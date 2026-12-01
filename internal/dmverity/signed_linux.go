@@ -16,12 +16,23 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+type signatureRejected struct{ error }
+
+func (e signatureRejected) Unwrap() error { return e.error }
+
+// A joined cleanup error disqualifies the rejection.
+func isSignatureRejected(err error) bool {
+	_, ok := err.(signatureRejected)
+	return ok
+}
+
 // OpenSigned activates a read-only mapper with mandatory kernel signature
-// verification. The envelope and signature framing must have been validated
-// by the caller.
-func OpenSigned(source, name string, e *erofssigned.Envelope) (uint64, error) {
+// verification. rejected is true only for a signed table-load signature
+// error with successful rollback. The envelope and outer signature framing
+// must have been validated by the caller.
+func OpenSigned(source, name string, e *erofssigned.Envelope) (dev uint64, rejected bool, err error) {
 	if len(e.Signature) == 0 {
-		return 0, errors.New("signed EROFS requires a signature")
+		return 0, false, errors.New("signed EROFS requires a signature")
 	}
 	// A thread whose signature key could not be unlinked must not be reused.
 	type result struct {
@@ -49,7 +60,13 @@ func OpenSigned(source, name string, e *erofssigned.Envelope) (uint64, error) {
 		ch <- result{dev: dev, err: err}
 	}()
 	r := <-ch
-	return r.dev, r.err
+	return r.dev, isSignatureRejected(r.err), r.err
+}
+
+// OpenNativeIntegrity activates a read-only mapper for the same EROFS
+// envelope without authenticating the root hash or installing a signature key.
+func OpenNativeIntegrity(source, name string, e *erofssigned.Envelope) (uint64, error) {
+	return openNativeMapper(source, name, "", e)
 }
 
 func openNativeMapper(source, name, signatureKey string, e *erofssigned.Envelope) (_ uint64, retErr error) {
@@ -72,7 +89,7 @@ func openNativeMapper(source, name, signatureKey string, e *erofssigned.Envelope
 		return 0, err
 	}
 	defer control.Close()
-	return activateSignedMapper(control, name, target)
+	return activateSignedMapper(control, name, target, signatureKey != "")
 }
 
 func signedTarget(loop, key string, e *erofssigned.Envelope) (dm.Target, error) {
@@ -103,7 +120,7 @@ type signedMapperControl interface {
 	RemoveDevice(name string) error
 }
 
-func activateSignedMapper(control signedMapperControl, name string, target dm.Target) (_ uint64, retErr error) {
+func activateSignedMapper(control signedMapperControl, name string, target dm.Target, requireSignature bool) (_ uint64, retErr error) {
 	dev, err := control.CreateDevice(name)
 	if err != nil {
 		// In particular, do not remove or reuse someone else's device on EEXIST.
@@ -117,7 +134,11 @@ func activateSignedMapper(control signedMapperControl, name string, target dm.Ta
 		}
 	}()
 	if err := control.LoadTable(name, []dm.Target{target}); err != nil {
-		return 0, fmt.Errorf("load native verity table: %w", err)
+		loadErr := fmt.Errorf("load native verity table: %w", err)
+		if requireSignature && (errors.Is(err, unix.ENOKEY) || errors.Is(err, unix.EKEYREJECTED) || errors.Is(err, unix.EBADMSG)) {
+			return 0, signatureRejected{loadErr}
+		}
+		return 0, loadErr
 	}
 	if err := control.SuspendDevice(name, false); err != nil {
 		return 0, fmt.Errorf("resume native verity table: %w", err)
