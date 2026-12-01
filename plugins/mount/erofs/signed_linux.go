@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -16,14 +17,17 @@ import (
 	"github.com/containerd/containerd/v2/core/mount"
 	"github.com/containerd/containerd/v2/internal/dmverity"
 	"github.com/containerd/containerd/v2/internal/erofssigned"
+	"github.com/containerd/continuity"
 	"github.com/containerd/log"
 	"github.com/google/uuid"
+	"github.com/moby/sys/mountinfo"
 	"golang.org/x/sys/unix"
 )
 
 const (
 	signedMapperPrefix = "containerd-erofs-signed-"
 	auditMapperPrefix  = signedMapperPrefix + "audit-"
+	mapperRecord       = ".signed-verity-uuid"
 )
 
 func inspectSignedMount(m mount.Mount) (*erofssigned.Envelope, error) {
@@ -69,21 +73,32 @@ func inspectSignedMount(m mount.Mount) (*erofssigned.Envelope, error) {
 }
 
 type signedMountOps struct {
-	activate  func(source, name string, e *erofssigned.Envelope) (dev uint64, rejected bool, err error)
-	integrity func(source, name string, e *erofssigned.Envelope) (uint64, error)
+	activate  func(source, name, id string, e *erofssigned.Envelope) (dev uint64, rejected bool, err error)
+	integrity func(source, name, id string, e *erofssigned.Envelope) (uint64, error)
 	audit     func() bool
 	open      func(path string, dev uint64) (io.ReaderAt, io.Closer, error)
-	close     func(name string) error
+	close     func(id string) error
 	mount     func(mount.Mount, string) error
 }
 
 func mountSigned(ctx context.Context, m mount.Mount, mp string, e *erofssigned.Envelope, ops signedMountOps) (_ mount.ActiveMount, retErr error) {
-	name := signedMapperPrefix + uuid.NewString()
+	var name, id string
+	record := func(prefix string) error {
+		name, id = prefix+uuid.NewString(), uuid.NewString()
+		if err := continuity.AtomicWriteFile(filepath.Join(mp, mapperRecord), []byte(id), 0600); err != nil {
+			return fmt.Errorf("record signed EROFS mapper UUID: %w", err)
+		}
+		return nil
+	}
+
 	var dev uint64
 	rejected := true
 	err := e.ValidateSignatureFraming()
 	if err == nil {
-		dev, rejected, err = ops.activate(m.Source, name, e)
+		if err := record(signedMapperPrefix); err != nil {
+			return mount.ActiveMount{}, err
+		}
+		dev, rejected, err = ops.activate(m.Source, name, id, e)
 	}
 	var rejection error
 	if err != nil {
@@ -91,15 +106,18 @@ func mountSigned(ctx context.Context, m mount.Mount, mp string, e *erofssigned.E
 			return mount.ActiveMount{}, err
 		}
 		rejection = err
-		name = auditMapperPrefix + uuid.NewString()
-		dev, err = ops.integrity(m.Source, name, e)
+		// A kernel rejection is eligible only after the signed mapper was removed.
+		if err := record(auditMapperPrefix); err != nil {
+			return mount.ActiveMount{}, errors.Join(rejection, err)
+		}
+		dev, err = ops.integrity(m.Source, name, id, e)
 		if err != nil {
 			return mount.ActiveMount{}, errors.Join(rejection, fmt.Errorf("activate audit-only EROFS integrity mapper: %w", err))
 		}
 	}
 	defer func() {
 		if retErr != nil {
-			retErr = errors.Join(retErr, rejection, ops.close(name))
+			retErr = errors.Join(retErr, rejection, ops.close(id))
 		}
 	}()
 	device := dmverity.DevicePath(name)
@@ -124,6 +142,42 @@ func mountSigned(ctx context.Context, m mount.Mount, mp string, e *erofssigned.E
 	}
 	t := time.Now()
 	return mount.ActiveMount{Mount: verifiedMount, MountPoint: mp, MountedAt: &t, NoReuse: true}, nil
+}
+
+// The record is below the mountpoint so the manager only sees its usual
+// target and type marker. Never read a record from a mounted filesystem.
+func cleanupSignedMapper(mp string, closeMapper func(string) error) (bool, error) {
+	mounted, err := mountinfo.Mounted(mp)
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if mounted {
+		return false, fmt.Errorf("EROFS target %q is still mounted", mp)
+	}
+	path := filepath.Join(mp, mapperRecord)
+	f, err := os.OpenFile(path, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("open signed EROFS mapper record: %w", err)
+	}
+	defer f.Close()
+	const uuidLen = 36
+	b, err := io.ReadAll(io.LimitReader(f, uuidLen+1))
+	if err != nil {
+		return false, fmt.Errorf("read signed EROFS mapper UUID: %w", err)
+	}
+	id, err := uuid.Parse(string(b))
+	if err != nil || len(b) != uuidLen || id.Version() != 4 || id.String() != string(b) {
+		return false, fmt.Errorf("invalid signed EROFS mapper UUID in %q", path)
+	}
+	// The mount manager removes this record with the activation directory only
+	// after all targets are cleaned up. A failed removal leaves it for GC.
+	return true, closeMapper(id.String())
 }
 
 func openSignedDevice(path string, dev uint64) (io.ReaderAt, io.Closer, error) {

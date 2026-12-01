@@ -45,7 +45,7 @@ func TestSignedMapperActivation(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := &fakeSignedMapper{fail: tc.stage, stageErr: unix.EKEYREJECTED, removeErr: os.ErrPermission}
-			dev, err := activateSignedMapper(c, "test-sig", target, true)
+			dev, err := activateSignedMapper(c, "test-sig", "owner-id", target, true)
 			if tc.stage == "" {
 				require.NoError(t, err)
 				require.Equal(t, uint64(42), dev)
@@ -58,6 +58,9 @@ func TestSignedMapperActivation(t *testing.T) {
 			}
 			require.False(t, isSignatureRejected(err))
 			require.Equal(t, tc.wantCalls, c.calls)
+			if len(tc.wantCalls) > 1 && tc.wantCalls[len(tc.wantCalls)-1] == "remove" {
+				require.Equal(t, "owner-id", c.removed)
+			}
 		})
 	}
 }
@@ -80,7 +83,7 @@ func TestSignedMapperRejection(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := &fakeSignedMapper{fail: tc.stage, stageErr: tc.err}
-			_, err := activateSignedMapper(c, "test-mapper", dm.Target{}, tc.signed)
+			_, err := activateSignedMapper(c, "test-mapper", "owner-id", dm.Target{}, tc.signed)
 			require.ErrorIs(t, err, tc.err)
 			require.Equal(t, tc.wantRetry, isSignatureRejected(err))
 			require.False(t, isSignatureRejected(errors.Join(err, os.ErrPermission)), "failed key unlink disqualifies retry")
@@ -89,14 +92,21 @@ func TestSignedMapperRejection(t *testing.T) {
 	}
 }
 
+func TestRemoveMissingSignedMapper(t *testing.T) {
+	c := &fakeSignedMapper{removeErr: unix.ENXIO}
+	require.NoError(t, removeSignedMapper(c, "orphan-id"))
+	require.Equal(t, "orphan-id", c.removed)
+}
+
 type fakeSignedMapper struct {
 	calls     []string
 	fail      string
 	stageErr  error
 	removeErr error
+	removed   string
 }
 
-func (c *fakeSignedMapper) CreateDevice(string) (uint64, error) {
+func (c *fakeSignedMapper) CreateDeviceWithUUID(string, string) (uint64, error) {
 	c.calls = append(c.calls, "create")
 	if c.fail == "create" {
 		return 0, unix.EEXIST
@@ -120,7 +130,8 @@ func (c *fakeSignedMapper) SuspendDevice(string, bool) error {
 	return nil
 }
 
-func (c *fakeSignedMapper) RemoveDevice(string) error {
+func (c *fakeSignedMapper) RemoveDeviceByUUID(id string) error {
 	c.calls = append(c.calls, "remove")
+	c.removed = id
 	return c.removeErr
 }

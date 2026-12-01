@@ -175,9 +175,17 @@ func makeBaseIoctl(name, uuid string, totalDataSize int) dmIoctl {
 }
 
 func (c *Control) CreateDevice(name string) (uint64, error) {
+	return c.CreateDeviceWithUUID(name, "")
+}
+
+// CreateDeviceWithUUID assigns the UUID in the same ioctl that creates the device.
+func (c *Control) CreateDeviceWithUUID(name, uuid string) (uint64, error) {
+	if len(uuid) >= DMUUIDLen {
+		return 0, fmt.Errorf("dm create %q: UUID too long", name)
+	}
 	buf := make([]byte, unsafe.Sizeof(dmIoctl{}))
 	io := (*dmIoctl)(unsafe.Pointer(&buf[0]))
-	*io = makeBaseIoctl(name, "", len(buf))
+	*io = makeBaseIoctl(name, uuid, len(buf))
 	if err := c.rawIoctl(DMDevCreateCMD, unsafe.Pointer(io)); err != nil {
 		return 0, fmt.Errorf("dm create '%s': %w", name, err)
 	}
@@ -190,6 +198,18 @@ func (c *Control) RemoveDevice(name string) error {
 	*io = makeBaseIoctl(name, "", len(buf))
 	if err := c.rawIoctl(DMDevRemoveCMD, unsafe.Pointer(io)); err != nil {
 		return fmt.Errorf("dm remove '%s': %w", name, err)
+	}
+	return nil
+}
+
+// RemoveDeviceByUUID selects the device by UUID in the remove ioctl itself.
+func (c *Control) RemoveDeviceByUUID(uuid string) error {
+	if uuid == "" || len(uuid) >= DMUUIDLen {
+		return errors.New("dm remove: invalid UUID length")
+	}
+	io := makeBaseIoctl("", uuid, int(unsafe.Sizeof(dmIoctl{})))
+	if err := c.rawIoctl(DMDevRemoveCMD, unsafe.Pointer(&io)); err != nil {
+		return fmt.Errorf("dm remove UUID %q: %w", uuid, err)
 	}
 	return nil
 }

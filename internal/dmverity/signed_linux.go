@@ -30,7 +30,7 @@ func isSignatureRejected(err error) bool {
 // verification. rejected is true only for a signed table-load signature
 // error with successful rollback. The envelope and outer signature framing
 // must have been validated by the caller.
-func OpenSigned(source, name string, e *erofssigned.Envelope) (dev uint64, rejected bool, err error) {
+func OpenSigned(source, name, uuid string, e *erofssigned.Envelope) (dev uint64, rejected bool, err error) {
 	if len(e.Signature) == 0 {
 		return 0, false, errors.New("signed EROFS requires a signature")
 	}
@@ -48,10 +48,10 @@ func OpenSigned(source, name string, e *erofssigned.Envelope) (dev uint64, rejec
 			ch <- result{err: fmt.Errorf("load dm-verity signature: %w", err)}
 			return
 		}
-		dev, err := openNativeMapper(source, name, name, e)
+		dev, err := openNativeMapper(source, name, uuid, name, e)
 		if unlinkErr := keyring.UnlinkKeyFromThreadKeyring(id); unlinkErr != nil {
 			if err == nil {
-				err = CloseSigned(name)
+				err = CloseSigned(uuid)
 			}
 			ch <- result{err: errors.Join(err, fmt.Errorf("unlink dm-verity signature: %w", unlinkErr))}
 			return
@@ -65,11 +65,11 @@ func OpenSigned(source, name string, e *erofssigned.Envelope) (dev uint64, rejec
 
 // OpenNativeIntegrity activates a read-only mapper for the same EROFS
 // envelope without authenticating the root hash or installing a signature key.
-func OpenNativeIntegrity(source, name string, e *erofssigned.Envelope) (uint64, error) {
-	return openNativeMapper(source, name, "", e)
+func OpenNativeIntegrity(source, name, uuid string, e *erofssigned.Envelope) (uint64, error) {
+	return openNativeMapper(source, name, uuid, "", e)
 }
 
-func openNativeMapper(source, name, signatureKey string, e *erofssigned.Envelope) (_ uint64, retErr error) {
+func openNativeMapper(source, name, uuid, signatureKey string, e *erofssigned.Envelope) (_ uint64, retErr error) {
 	loop, err := mount.SetupLoop(source, mount.LoopParams{Readonly: true, Autoclear: true})
 	if err != nil {
 		return 0, fmt.Errorf("set up signed EROFS loop: %w", err)
@@ -89,7 +89,7 @@ func openNativeMapper(source, name, signatureKey string, e *erofssigned.Envelope
 		return 0, err
 	}
 	defer control.Close()
-	return activateSignedMapper(control, name, target, signatureKey != "")
+	return activateSignedMapper(control, name, uuid, target, signatureKey != "")
 }
 
 func signedTarget(loop, key string, e *erofssigned.Envelope) (dm.Target, error) {
@@ -114,21 +114,21 @@ func signedTarget(loop, key string, e *erofssigned.Envelope) (dm.Target, error) 
 }
 
 type signedMapperControl interface {
-	CreateDevice(name string) (uint64, error)
+	CreateDeviceWithUUID(name, uuid string) (uint64, error)
 	LoadTable(name string, targets []dm.Target) error
 	SuspendDevice(name string, suspend bool) error
-	RemoveDevice(name string) error
+	RemoveDeviceByUUID(uuid string) error
 }
 
-func activateSignedMapper(control signedMapperControl, name string, target dm.Target, requireSignature bool) (_ uint64, retErr error) {
-	dev, err := control.CreateDevice(name)
+func activateSignedMapper(control signedMapperControl, name, uuid string, target dm.Target, requireSignature bool) (_ uint64, retErr error) {
+	dev, err := control.CreateDeviceWithUUID(name, uuid)
 	if err != nil {
 		// In particular, do not remove or reuse someone else's device on EEXIST.
 		return 0, err
 	}
 	defer func() {
 		if retErr != nil {
-			if err := removeSignedMapper(control, name); err != nil {
+			if err := removeSignedMapper(control, uuid); err != nil {
 				retErr = errors.Join(retErr, fmt.Errorf("remove native verity mapper: %w", err))
 			}
 		}
@@ -146,18 +146,18 @@ func activateSignedMapper(control signedMapperControl, name string, target dm.Ta
 	return dev, nil
 }
 
-// CloseSigned removes an owned signed mapper even if no device node appeared.
-func CloseSigned(name string) error {
+// CloseSigned removes the mapper with the activation's UUID even if no device node appeared.
+func CloseSigned(uuid string) error {
 	control, err := dm.Open()
 	if err != nil {
 		return err
 	}
 	defer control.Close()
-	return removeSignedMapper(control, name)
+	return removeSignedMapper(control, uuid)
 }
 
-func removeSignedMapper(control signedMapperControl, name string) error {
-	if err := control.RemoveDevice(name); !errors.Is(err, unix.ENXIO) {
+func removeSignedMapper(control signedMapperControl, uuid string) error {
+	if err := control.RemoveDeviceByUUID(uuid); !errors.Is(err, unix.ENXIO) {
 		return err
 	}
 	return nil
