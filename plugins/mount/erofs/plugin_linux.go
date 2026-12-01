@@ -252,6 +252,10 @@ func doMount(m mount.Mount, target string) error {
 }
 
 func (h *erofsMountHandler) Unmount(ctx context.Context, path string) error {
+	return unmountErofs(ctx, path, mount.Unmount, dmverity.CloseSigned)
+}
+
+func unmountErofs(ctx context.Context, path string, unmount func(string, int) error, closeSigned func(string) error) error {
 	// Check what's currently mounted to determine if dm-verity device cleanup is needed
 	var deviceName string
 	mountInfo, err := mount.Lookup(path)
@@ -262,16 +266,20 @@ func (h *erofsMountHandler) Unmount(ctx context.Context, path string) error {
 		}
 	}
 
-	err = mount.Unmount(path, 0)
+	err = unmount(path, 0)
 
-	if strings.HasPrefix(deviceName, signedMapperPrefix) {
-		if err != nil {
-			return err
+	if err == nil || os.IsNotExist(err) {
+		found, cleanupErr := cleanupSignedMapper(path, closeSigned)
+		if cleanupErr != nil || found {
+			return cleanupErr
 		}
-		return dmverity.CloseSigned(deviceName)
+		if strings.HasPrefix(deviceName, signedMapperPrefix) {
+			return fmt.Errorf("missing ownership record for signed EROFS device %q", deviceName)
+		}
+		err = nil // The target may not have been created before interruption.
 	}
 
-	if deviceName != "" {
+	if deviceName != "" && !strings.HasPrefix(deviceName, signedMapperPrefix) {
 		log.G(ctx).WithFields(log.Fields{
 			"mount-point": path,
 			"device":      deviceName,
