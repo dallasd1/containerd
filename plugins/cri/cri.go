@@ -89,14 +89,9 @@ func initCRIService(ic *plugin.InitContext) (any, error) {
 	runtimeSvc := criRuntimePlugin.(server.RuntimeService)
 	imageSvc := criImagePlugin.(server.ImageService)
 	runtimeConfig := runtimeSvc.Config()
+	imageSvc.UpdateDefaultRuntimeName(runtimeConfig.DefaultRuntimeName)
 	for runtimeName, rt := range runtimeConfig.Runtimes {
-		if rt.Snapshotter != "" {
-			imagePlatform := images.ImagePlatform{
-				Snapshotter: rt.Snapshotter,
-				Platform:    platforms.DefaultSpec(),
-			}
-			imageSvc.UpdateRuntimeSnapshotter(runtimeName, imagePlatform)
-		}
+		imageSvc.UpdateRuntimeSnapshotter(runtimeName, images.ImagePlatform{Snapshotter: rt.Snapshotter})
 	}
 
 	ws, err := ic.GetSingle(plugins.WarningPlugin)

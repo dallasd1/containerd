@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	runtime "k8s.io/cri-api/pkg/apis/runtime/v1"
 
 	"github.com/containerd/platforms"
@@ -375,15 +376,18 @@ func TestEncryptedImagePullOpts(t *testing.T) {
 	}
 }
 
-func TestSnapshotterFromPodSandboxConfig(t *testing.T) {
+func TestResolveRequestRuntimeHandler(t *testing.T) {
 	defaultSnapshotter := "native"
 	runtimeSnapshotter := "devmapper"
+	signedPlatform, err := platforms.Parse("linux(+erofs-signed)/amd64")
+	require.NoError(t, err)
 	tests := []struct {
 		desc                string
 		podSandboxConfig    *runtime.PodSandboxConfig
 		runtimeHandler      string
 		expectedSnapshotter string
 		expectedErr         bool
+		defaultRuntime      string
 	}{
 		{
 			desc:                "should return default snapshotter for nil podSandboxConfig",
@@ -397,10 +401,15 @@ func TestSnapshotterFromPodSandboxConfig(t *testing.T) {
 			expectedSnapshotter: defaultSnapshotter,
 		},
 		{
-			desc:                "should return default snapshotter for runtime not found",
-			podSandboxConfig:    &runtime.PodSandboxConfig{},
-			runtimeHandler:      "runtime-not-exists",
-			expectedSnapshotter: defaultSnapshotter,
+			desc:             "should reject an unknown explicit runtime",
+			podSandboxConfig: &runtime.PodSandboxConfig{},
+			runtimeHandler:   "runtime-not-exists",
+			expectedErr:      true,
+		},
+		{
+			desc:                "should use configured default runtime even without sandbox config",
+			defaultRuntime:      "existing-runtime",
+			expectedSnapshotter: runtimeSnapshotter,
 		},
 		{
 			desc:                "should return snapshotter for existing runtime",
@@ -444,14 +453,22 @@ func TestSnapshotterFromPodSandboxConfig(t *testing.T) {
 		t.Run(tt.desc, func(t *testing.T) {
 			cri, _ := newTestCRIService()
 			cri.config.Snapshotter = defaultSnapshotter
+			cri.UpdateDefaultRuntimeName(tt.defaultRuntime)
 			cri.runtimePlatforms["existing-runtime"] = ImagePlatform{
-				Platform:    platforms.DefaultSpec(),
+				Platform:    &signedPlatform,
 				Snapshotter: runtimeSnapshotter,
 			}
-			snapshotter, err := cri.snapshotterFromPodSandboxConfig(context.Background(), "test-image", tt.podSandboxConfig, tt.runtimeHandler)
-			assert.Equal(t, tt.expectedSnapshotter, snapshotter)
+			resolved, err := cri.resolveRequestRuntimeHandler(context.Background(), tt.podSandboxConfig, tt.runtimeHandler)
 			if tt.expectedErr {
 				assert.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.expectedSnapshotter, resolved.Snapshotter)
+			if tt.expectedSnapshotter == runtimeSnapshotter {
+				assert.Equal(t, &signedPlatform, resolved.Platform)
+			} else {
+				assert.Nil(t, resolved.Platform)
 			}
 		})
 	}

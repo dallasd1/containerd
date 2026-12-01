@@ -37,6 +37,7 @@ import (
 	criconfig "github.com/containerd/containerd/v2/internal/cri/config"
 	crilabels "github.com/containerd/containerd/v2/internal/cri/labels"
 	customopts "github.com/containerd/containerd/v2/internal/cri/opts"
+	criimages "github.com/containerd/containerd/v2/internal/cri/server/images"
 	"github.com/containerd/containerd/v2/internal/cri/server/podsandbox/types"
 	sandboxstore "github.com/containerd/containerd/v2/internal/cri/store/sandbox"
 	ctrdutil "github.com/containerd/containerd/v2/internal/cri/util"
@@ -83,7 +84,7 @@ func (c *Controller) Start(ctx context.Context, id string) (cin sandbox.Controll
 	if err != nil {
 		return cin, fmt.Errorf("failed to parse image reference %q: %w", sandboxImage, err)
 	}
-	pauseImage, err := c.client.GetImage(ctx, normalized.String())
+	pauseImage, err := criimages.GetImageWithPullPlatform(ctx, c.client, normalized.String())
 	if err != nil {
 		return cin, fmt.Errorf("failed to get sandbox image %q: %w", normalized.String(), err)
 	}
