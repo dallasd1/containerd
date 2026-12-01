@@ -4,6 +4,7 @@
 package dmverity
 
 import (
+	"errors"
 	"os"
 	"strings"
 	"testing"
@@ -26,6 +27,12 @@ func TestSignedMapperActivation(t *testing.T) {
 	require.Equal(t, "2 root_hash_sig_key_desc test-sig", strings.Join(fields[10:], " "))
 	require.Equal(t, layer.RootHash, fields[8])
 
+	integrityTarget, err := signedTarget("/dev/loop9", "", layer)
+	require.NoError(t, err)
+	require.Equal(t, target.Length, integrityTarget.Length)
+	require.Equal(t, target.Type, integrityTarget.Type)
+	require.Equal(t, fields[:10], strings.Fields(integrityTarget.Params))
+
 	for _, tc := range []struct {
 		name      string
 		stage     string
@@ -38,7 +45,7 @@ func TestSignedMapperActivation(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := &fakeSignedMapper{fail: tc.stage, stageErr: unix.EKEYREJECTED, removeErr: os.ErrPermission}
-			dev, err := activateSignedMapper(c, "test-sig", target)
+			dev, err := activateSignedMapper(c, "test-sig", target, true)
 			if tc.stage == "" {
 				require.NoError(t, err)
 				require.Equal(t, uint64(42), dev)
@@ -49,7 +56,35 @@ func TestSignedMapperActivation(t *testing.T) {
 					require.ErrorIs(t, err, os.ErrPermission, "cleanup failures must not be hidden")
 				}
 			}
+			require.False(t, isSignatureRejected(err))
 			require.Equal(t, tc.wantCalls, c.calls)
+		})
+	}
+}
+
+func TestSignedMapperRejection(t *testing.T) {
+	for _, tc := range []struct {
+		name, stage string
+		err         error
+		signed      bool
+		wantRetry   bool
+	}{
+		{"mismatch", "load", unix.EKEYREJECTED, true, true},
+		{"unknown key", "load", unix.ENOKEY, true, true},
+		{"malformed signature", "load", unix.EBADMSG, true, true},
+		{"invalid table", "load", unix.EINVAL, true, false},
+		{"unsupported", "load", unix.ENOPKG, true, false},
+		{"I/O failure", "load", unix.EIO, true, false},
+		{"wrong stage", "resume", unix.EKEYREJECTED, true, false},
+		{"integrity-only load", "load", unix.EKEYREJECTED, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &fakeSignedMapper{fail: tc.stage, stageErr: tc.err}
+			_, err := activateSignedMapper(c, "test-mapper", dm.Target{}, tc.signed)
+			require.ErrorIs(t, err, tc.err)
+			require.Equal(t, tc.wantRetry, isSignatureRejected(err))
+			require.False(t, isSignatureRejected(errors.Join(err, os.ErrPermission)), "failed key unlink disqualifies retry")
+			require.Equal(t, "remove", c.calls[len(c.calls)-1])
 		})
 	}
 }

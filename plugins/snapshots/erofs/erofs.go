@@ -35,6 +35,7 @@ import (
 	"github.com/containerd/containerd/v2/internal/dmverity"
 	"github.com/containerd/containerd/v2/internal/erofssigned"
 	"github.com/containerd/containerd/v2/internal/fsverity"
+	"github.com/containerd/containerd/v2/internal/ipe"
 	"github.com/containerd/containerd/v2/internal/userns"
 )
 
@@ -116,6 +117,7 @@ type snapshotter struct {
 	blockMode       bool
 	remapIDs        bool
 	dmverityMode    string
+	inIPEAuditMode  func() bool
 }
 
 // NewSnapshotter returns a Snapshotter which uses EROFS+OverlayFS. The layers
@@ -192,6 +194,7 @@ func NewSnapshotter(root string, opts ...Opt) (snapshots.Snapshotter, error) {
 		blockMode:       config.defaultSize > 0,
 		remapIDs:        config.remapIDs,
 		dmverityMode:    config.dmverityMode,
+		inIPEAuditMode:  ipe.InAuditMode,
 	}, nil
 }
 
@@ -324,6 +327,11 @@ func (s *snapshotter) createErofsMount(layerBlob string) (mount.Mount, error) {
 		return mount.Mount{}, err
 	} else if envelope != nil {
 		options = append(options, erofssigned.MountOption, mount.NoReuseOption)
+		if s.auditMode() {
+			options = append(options, erofssigned.AuditFallbackOption)
+		} else if err := envelope.ValidateSignatureFraming(); err != nil {
+			return mount.Mount{}, err
+		}
 		return mount.Mount{Type: "erofs", Source: layerBlob, Options: options}, nil
 	}
 
@@ -340,8 +348,12 @@ func (s *snapshotter) createErofsMount(layerBlob string) (mount.Mount, error) {
 	}, nil
 }
 
+func (s *snapshotter) auditMode() bool {
+	return s.inIPEAuditMode != nil && s.inIPEAuditMode()
+}
+
 func (s *snapshotter) signedLayer(blob string) (*erofssigned.Envelope, error) {
-	e, err := erofssigned.Inspect(blob)
+	e, err := erofssigned.InspectLayout(blob)
 	if err != nil || e == nil {
 		return nil, err
 	}
@@ -691,8 +703,12 @@ func (s *snapshotter) Commit(ctx context.Context, name, key string, opts ...snap
 		}
 	}
 
-	if _, err := s.signedLayer(layerBlob); err != nil {
+	if envelope, err := s.signedLayer(layerBlob); err != nil {
 		return err
+	} else if envelope != nil {
+		if err := envelope.ValidateSignatureFraming(); err != nil && !s.auditMode() {
+			return err
+		}
 	}
 
 	// Enable fsverity on the EROFS layer if configured

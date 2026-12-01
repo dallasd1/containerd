@@ -53,7 +53,7 @@ func TestApplySignedFailureCleanup(t *testing.T) {
 	})
 }
 
-func TestApplySignedRejectsMalformedSignature(t *testing.T) {
+func TestApplySignedPreservesMalformedSignatureWithoutCertifyingIt(t *testing.T) {
 	b, err := os.ReadFile("../../../internal/erofssigned/testdata/prism-native.erofs")
 	require.NoError(t, err)
 	e, err := erofssigned.Read(bytes.NewReader(b), int64(len(b)))
@@ -61,9 +61,17 @@ func TestApplySignedRejectsMalformedSignature(t *testing.T) {
 	clear(b[e.SignatureOffset : e.SignatureOffset+e.SignatureSize])
 	desc := ocispec.Descriptor{MediaType: erofssigned.MediaType, Digest: digest.FromBytes(b), Size: int64(len(b))}
 	path := filepath.Join(t.TempDir(), "layer.erofs")
-	_, err = (erofsDiff{}).applySigned(desc, bytes.NewReader(b), path)
+	got, err := (erofsDiff{}).applySigned(desc, bytes.NewReader(b), path)
+	require.NoError(t, err)
+	require.Equal(t, desc, got)
+	retained, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, b, retained)
+	_, err = erofssigned.InspectLayout(path)
+	require.NoError(t, err)
+	_, err = erofssigned.Inspect(path)
 	require.ErrorContains(t, err, "signature is not DER PKCS7 SignedData")
-	require.NoFileExists(t, path)
+	require.Error(t, rejectSignedUnderPlain(path))
 }
 
 type failingReader struct{}
