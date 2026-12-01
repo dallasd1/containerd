@@ -54,6 +54,22 @@ func (h *erofsMountHandler) Mount(ctx context.Context, m mount.Mount, mp string,
 		return mount.ActiveMount{}, errdefs.ErrNotImplemented
 	}
 
+	envelope, err := inspectSignedMount(m)
+	if err != nil {
+		return mount.ActiveMount{}, err
+	}
+	if envelope != nil {
+		if err := os.MkdirAll(mp, 0700); err != nil {
+			return mount.ActiveMount{}, err
+		}
+		return mountSigned(m, mp, envelope, signedMountOps{
+			activate: dmverity.OpenSigned,
+			open:     openSignedDevice,
+			close:    dmverity.CloseSigned,
+			mount:    doMount,
+		})
+	}
+
 	var dmverityDevice string
 	defer func() {
 		if retErr == nil || dmverityDevice == "" {
@@ -105,7 +121,7 @@ func (h *erofsMountHandler) Mount(ctx context.Context, m mount.Mount, mp string,
 		return mount.ActiveMount{}, err
 	}
 
-	err := error(unix.ENOTBLK)
+	err = unix.ENOTBLK
 	if !forceloop {
 		// Try to use file-backed mount feature if available (Linux 6.12+) first
 		err = doMount(m, mp)
@@ -244,6 +260,13 @@ func (h *erofsMountHandler) Unmount(ctx context.Context, path string) error {
 	}
 
 	err = mount.Unmount(path, 0)
+
+	if strings.HasPrefix(deviceName, signedMapperPrefix) {
+		if err != nil {
+			return err
+		}
+		return dmverity.CloseSigned(deviceName)
+	}
 
 	if deviceName != "" {
 		log.G(ctx).WithFields(log.Fields{

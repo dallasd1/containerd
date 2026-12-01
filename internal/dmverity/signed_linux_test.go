@@ -1,0 +1,91 @@
+// Copyright The containerd Authors.
+// SPDX-License-Identifier: Apache-2.0
+
+package dmverity
+
+import (
+	"os"
+	"strings"
+	"testing"
+
+	"github.com/containerd/containerd/v2/internal/erofssigned"
+	"github.com/containerd/go-dmverity/pkg/dm"
+	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
+)
+
+func TestSignedMapperActivation(t *testing.T) {
+	layer, err := erofssigned.Inspect("../erofssigned/testdata/prism-native.erofs")
+	require.NoError(t, err)
+	require.NotNil(t, layer)
+	target, err := signedTarget("/dev/loop9", "test-sig", layer)
+	require.NoError(t, err)
+	require.Equal(t, "verity", target.Type)
+	require.Equal(t, uint64(layer.HashOffset)/512, target.Length)
+	fields := strings.Fields(target.Params)
+	require.Equal(t, "2 root_hash_sig_key_desc test-sig", strings.Join(fields[10:], " "))
+	require.Equal(t, layer.RootHash, fields[8])
+
+	for _, tc := range []struct {
+		name      string
+		stage     string
+		wantCalls []string
+	}{
+		{"collision", "create", []string{"create"}},
+		{"untrusted", "load", []string{"create", "load", "remove"}},
+		{"resume failure", "resume", []string{"create", "load", "resume", "remove"}},
+		{"ownership transfers", "", []string{"create", "load", "resume"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &fakeSignedMapper{fail: tc.stage, stageErr: unix.EKEYREJECTED, removeErr: os.ErrPermission}
+			dev, err := activateSignedMapper(c, "test-sig", target)
+			if tc.stage == "" {
+				require.NoError(t, err)
+				require.Equal(t, uint64(42), dev)
+			} else {
+				require.Error(t, err)
+				require.Zero(t, dev)
+				if tc.stage != "create" {
+					require.ErrorIs(t, err, os.ErrPermission, "cleanup failures must not be hidden")
+				}
+			}
+			require.Equal(t, tc.wantCalls, c.calls)
+		})
+	}
+}
+
+type fakeSignedMapper struct {
+	calls     []string
+	fail      string
+	stageErr  error
+	removeErr error
+}
+
+func (c *fakeSignedMapper) CreateDevice(string) (uint64, error) {
+	c.calls = append(c.calls, "create")
+	if c.fail == "create" {
+		return 0, unix.EEXIST
+	}
+	return 42, nil
+}
+
+func (c *fakeSignedMapper) LoadTable(string, []dm.Target) error {
+	c.calls = append(c.calls, "load")
+	if c.fail == "load" {
+		return c.stageErr
+	}
+	return nil
+}
+
+func (c *fakeSignedMapper) SuspendDevice(string, bool) error {
+	c.calls = append(c.calls, "resume")
+	if c.fail == "resume" {
+		return c.stageErr
+	}
+	return nil
+}
+
+func (c *fakeSignedMapper) RemoveDevice(string) error {
+	c.calls = append(c.calls, "remove")
+	return c.removeErr
+}

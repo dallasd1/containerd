@@ -69,6 +69,7 @@ var (
 	bucketKeyLeases     = []byte("leases")
 	bucketKeyLease      = []byte("lease")
 	bucketKeyActive     = []byte("active")
+	bucketKeyNoReuse    = []byte("no-reuse")
 	bucketKeySystem     = []byte("system")
 	bucketKeyType       = []byte("type")
 	bucketKeySource     = []byte("source")
