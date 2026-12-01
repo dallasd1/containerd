@@ -17,7 +17,9 @@
 package plugin
 
 import (
+	"errors"
 	"fmt"
+	"runtime"
 
 	"github.com/containerd/platforms"
 	"github.com/containerd/plugin"
@@ -42,6 +44,9 @@ type Config struct {
 	// EnableDmverity enables dm-verity formatting for EROFS layers
 	// Linux only
 	EnableDmverity bool `toml:"enable_dmverity"`
+
+	// EnableSignedNative accepts the draft signed native layer format.
+	EnableSignedNative bool `toml:"enable_signed_native"`
 }
 
 func init() {
@@ -76,6 +81,12 @@ func init() {
 			config := ic.Config.(*Config)
 
 			var opts []erofs.DifferOpt
+			if config.EnableSignedNative {
+				if runtime.GOOS != "linux" {
+					return nil, errors.New("signed native EROFS requires Linux")
+				}
+				opts = append(opts, erofs.WithSignedNative())
+			}
 
 			if len(config.MkfsOptions) > 0 {
 				opts = append(opts, erofs.WithMkfsOptions(config.MkfsOptions))

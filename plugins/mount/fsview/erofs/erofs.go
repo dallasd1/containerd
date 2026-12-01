@@ -25,6 +25,7 @@ import (
 	"strings"
 
 	"github.com/containerd/containerd/v2/core/mount"
+	"github.com/containerd/containerd/v2/internal/erofssigned"
 	"github.com/containerd/containerd/v2/internal/fsview"
 	"github.com/containerd/errdefs"
 	"github.com/erofs/go-erofs"
@@ -40,6 +41,23 @@ func init() {
 
 func handleMount(m mount.Mount) (fsview.View, error) {
 	if m.Type != "erofs" {
+		return nil, errdefs.ErrNotImplemented
+	}
+	for _, opt := range m.Options {
+		if opt == erofssigned.MountOption {
+			return nil, errdefs.ErrNotImplemented
+		}
+		if source, ok := strings.CutPrefix(opt, "device="); ok && source != "" {
+			if e, err := erofssigned.Inspect(source); err != nil {
+				return nil, err
+			} else if e != nil {
+				return nil, errdefs.ErrNotImplemented
+			}
+		}
+	}
+	if e, err := erofssigned.Inspect(m.Source); err != nil {
+		return nil, err
+	} else if e != nil {
 		return nil, errdefs.ErrNotImplemented
 	}
 

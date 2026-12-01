@@ -1,0 +1,64 @@
+# Signed native EROFS prototype
+
+This Linux proof of concept accepts the draft layer media type
+`application/vnd.erofs.layer.v1+dmverity`. It does not discover referrers,
+select images, or require signatures on ordinary images. An OCI index can
+advertise a regular `linux/amd64` child alongside one with
+`os.features: ["erofs-signed"]`; opt in with the existing
+`linux(+erofs-signed)/amd64` runtime platform and the `erofs` snapshotter.
+
+The Prism v3 format is an uncompressed, single-device EROFS image padded to
+4 KiB, a SHA-256 dm-verity superblock and hash tree, a detached DER PKCS#7
+signature of the 64 lowercase ASCII hex characters of the root hash
+(no newline), and a 96-byte `EROFSVS3` trailer. The runtime checks that
+dm-verity covers the whole padded filesystem and confirms its superblock
+through the verified device before mounting. This format does not attest
+to the source tar DiffID; the binding-era draft is rejected rather than
+opened as a plain layer. The DiffID is the digest of the *entire* layer, including the
+signature and trailer; ordinary OCI ChainIDs therefore distinguish signatures.
+The signed media type has no transport-compression suffix.
+
+## Local configuration
+
+```toml
+[plugins."io.containerd.differ.v1.erofs"]
+  enable_signed_native = true  # default: false (new signed-layer ingestion)
+  enable_dmverity = false      # local unsigned formatting is independent
+
+[plugins."io.containerd.snapshotter.v1.erofs"]
+  dmverity_mode = "auto"
+```
+
+Use the EROFS snapshotter and leave the EROFS mount handler and mount manager
+enabled. If using the generic diff service, order `erofs` before `walking` in
+`[plugins."io.containerd.service.v1.diff-service"]`. No extra CRI platform
+selection setting is introduced by this change. An example runtime platform
+preference for the EROFS lane is `linux(+erofs-signed)/amd64`.
+
+| Layer | `dmverity_mode = "off"` | `dmverity_mode = "auto"` | `dmverity_mode = "on"` |
+|---|---|---|---|
+| Upstream unsigned native EROFS or tar-derived EROFS | Normal unsigned path | Use upstream `.dmverity` sidecar if present | Upstream `.dmverity` sidecar required |
+| Signed native v3 (ingestion opted in) | Reject at snapshot commit/mount | Signature-required mapping on activation | Same signature-required mapping; no unsigned sidecar needed |
+
+Pull and commit check the descriptor and framing, not the signer. Activation
+needs a Linux EROFS driver, loop and device-mapper support (including
+`CONFIG_DM_VERITY_VERIFY_ROOTHASH_SIG`), device nodes, a usable thread keyring,
+and a signer trusted by the kernel's configured dm-verity verification keyring.
+The handler uses one fresh read-only mapper per backing mount with
+`root_hash_sig_key_desc`; it checks the mapper identity and reads the superblock
+through that mapper before mounting. Signature rejections, missing support,
+and block verification failures fail closed.
+No IPE policy or trust enrollment is supplied by the prototype.
+
+The 2.3 mount manager gives each distinct activation a private mount target
+and does not share backing mounts by spec. It refuses to reuse an active name
+if either activation requires a signed mount, including after daemon restart.
+Delete the prior task/activation before starting a replacement with that name.
+Drain signed workloads before rolling back to a daemon without this support.
+Ordinary EROFS layers and the overlayfs snapshotter are unchanged.
+
+The differ keeps a local `.signed` marker so a missing or damaged footer in an
+ingested snapshot is rejected. Signed layers use individual mounts: the
+userspace EROFS fsview and merged fsmeta cannot expose their raw bytes. This is
+not a signature-enforcing image-selection or admission policy; unsigned OCI
+images remain supported.

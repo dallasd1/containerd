@@ -371,6 +371,62 @@ func TestActivateAlreadyExists(t *testing.T) {
 	assert.NoError(t, m.Deactivate(ctx, "task1"))
 }
 
+type freshMountHandler struct{ noopHandler }
+
+func (h *freshMountHandler) Mount(ctx context.Context, m mount.Mount, mp string, previous []mount.ActiveMount) (mount.ActiveMount, error) {
+	active, err := h.noopHandler.Mount(ctx, m, mp, previous)
+	active.NoReuse = true
+	return active, err
+}
+
+func TestActivateRequiresFreshMount(t *testing.T) {
+	td := t.TempDir()
+	ctx := namespaces.WithNamespace(t.Context(), "test")
+	count := new(atomic.Int32)
+	open := func() mount.Manager {
+		db, err := bolt.Open(filepath.Join(td, "mounts.db"), 0600, nil)
+		require.NoError(t, err)
+		m, err := NewManager(db, filepath.Join(td, "m"),
+			WithMountHandler("noop", &noopHandler{mounts: count}),
+			WithMountHandler("fresh", &freshMountHandler{noopHandler{mounts: count}}))
+		require.NoError(t, err)
+		return m
+	}
+	m := open()
+	ordinary := []mount.Mount{{Type: "noop", Source: "ordinary"}}
+	first := []mount.Mount{{Type: "fresh", Source: "signature-1"}}
+	renewed := []mount.Mount{{Type: "fresh", Source: "signature-2", Options: []string{mount.NoReuseOption}}}
+	_, err := m.Activate(ctx, "task1", ordinary)
+	require.NoError(t, err)
+	_, err = m.Activate(ctx, "task2", first)
+	require.NoError(t, err)
+	_, err = m.Activate(ctx, "task3", renewed)
+	require.NoError(t, err)
+	require.NoError(t, m.(io.Closer).Close())
+
+	m = open()
+	t.Cleanup(func() { assert.NoError(t, m.(io.Closer).Close()) })
+	_, err = m.Activate(ctx, "task1", ordinary)
+	require.ErrorIs(t, err, errdefs.ErrAlreadyExists)
+	_, err = m.Activate(ctx, "task1", renewed)
+	require.ErrorIs(t, err, errdefs.ErrFailedPrecondition)
+	_, err = m.Activate(ctx, "task2", ordinary)
+	require.ErrorIs(t, err, errdefs.ErrFailedPrecondition)
+	_, err = m.Activate(ctx, "task2", renewed)
+	require.ErrorIs(t, err, errdefs.ErrFailedPrecondition)
+	_, err = m.Activate(ctx, "task3", renewed, mount.WithAllowMountType("fresh"))
+	require.ErrorIs(t, err, errdefs.ErrFailedPrecondition)
+	require.EqualValues(t, 3, count.Load())
+
+	require.NoError(t, m.Deactivate(ctx, "task2"))
+	require.NoError(t, m.Deactivate(ctx, "task3"))
+	ai, err := m.Activate(ctx, "task2", renewed)
+	require.NoError(t, err)
+	require.Equal(t, "signature-2", ai.Active[0].Source)
+	require.Empty(t, ai.Active[0].Options)
+	require.Equal(t, []string{mount.NoReuseOption}, renewed[0].Options)
+}
+
 func TestActivateStaleIncomplete(t *testing.T) {
 	td := t.TempDir()
 	metadb := filepath.Join(td, "mounts.db")

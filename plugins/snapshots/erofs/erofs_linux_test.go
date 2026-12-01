@@ -37,6 +37,7 @@ import (
 	"github.com/containerd/containerd/v2/core/snapshots/storage"
 	"github.com/containerd/containerd/v2/core/snapshots/testsuite"
 	"github.com/containerd/containerd/v2/internal/dmverity"
+	"github.com/containerd/containerd/v2/internal/erofssigned"
 	"github.com/containerd/containerd/v2/internal/erofsutils"
 	"github.com/containerd/containerd/v2/internal/fsverity"
 	"github.com/containerd/containerd/v2/pkg/archive/tartest"
@@ -739,6 +740,7 @@ func TestMountFsMeta(t *testing.T) {
 	parents := []string{"p0", "p1", "p2"}
 	for _, id := range parents {
 		require.NoError(t, os.MkdirAll(filepath.Join(root, "snapshots", id), 0755))
+		require.NoError(t, os.WriteFile(s.layerBlobPath(id), []byte("layer"), 0644))
 	}
 
 	writeMeta := func(t *testing.T, id string, contents []byte) {
@@ -849,6 +851,29 @@ func TestMountsWithMergedFsMeta(t *testing.T) {
 	overlay := mounts[3]
 	assert.Equal(t, "format/mkdir/overlay", overlay.Type)
 	assert.Contains(t, overlay.Options, "lowerdir={{ overlay 0 2 }}")
+}
+
+func TestMountsWithSignedParent(t *testing.T) {
+	s := &snapshotter{root: t.TempDir()}
+	for _, id := range []string{"plain", "signed"} {
+		require.NoError(t, os.MkdirAll(filepath.Dir(s.layerBlobPath(id)), 0755))
+	}
+	b, err := os.ReadFile("../../../internal/erofssigned/testdata/prism-native.erofs")
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(s.layerBlobPath("signed"), b, 0644))
+	require.NoError(t, os.WriteFile(s.layerBlobPath("plain"), []byte("layer"), 0644))
+	require.NoError(t, os.WriteFile(s.fsMetaPath("plain"), []byte("merged"), 0644))
+	snap := storage.Snapshot{Kind: snapshots.KindView, ParentIDs: []string{"plain", "signed"}}
+
+	mounts, err := s.mounts(snap, snapshots.Info{})
+	require.NoError(t, err)
+	require.Len(t, mounts, 3)
+	require.Equal(t, s.layerBlobPath("plain"), mounts[0].Source)
+	require.Equal(t, mount.Mount{
+		Type: "erofs", Source: s.layerBlobPath("signed"),
+		Options: []string{"ro", "loop", erofssigned.MountOption, mount.NoReuseOption},
+	}, mounts[1])
+	require.Contains(t, mounts[2].Options, "lowerdir={{ overlay 0 1 }}")
 }
 
 // TestMountsWithMergedFsMetaOnTopParent covers the case where the merged
