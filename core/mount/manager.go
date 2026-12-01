@@ -48,6 +48,10 @@ type Handler interface {
 	Unmount(context.Context, string) error
 }
 
+// NoReuseOption requires the manager to perform this mount and to refuse
+// reuse of the activation by name, even if the request has not changed.
+const NoReuseOption = "X-containerd.mount.no-reuse"
+
 // Transformer is an interface that can make changes to the mount based on
 // the previous mount state. This can be used to update the values of the
 // mount, such as with formatting, or for mount initialization that do not
@@ -114,6 +118,9 @@ type ActiveMount struct {
 
 	// MountPoint is the filesystem mount location
 	MountPoint string
+
+	// NoReuse also lets a handler require fresh activation based on what it mounted.
+	NoReuse bool
 
 	// MountData is metadata used by the mount type which can also be used by
 	// subsequent mounts.

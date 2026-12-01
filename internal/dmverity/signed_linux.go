@@ -1,0 +1,143 @@
+// Copyright The containerd Authors.
+// SPDX-License-Identifier: Apache-2.0
+
+package dmverity
+
+import (
+	"errors"
+	"fmt"
+	"runtime"
+
+	"github.com/containerd/containerd/v2/core/mount"
+	"github.com/containerd/containerd/v2/internal/erofssigned"
+	"github.com/containerd/go-dmverity/pkg/dm"
+	"github.com/containerd/go-dmverity/pkg/keyring"
+	"github.com/containerd/go-dmverity/pkg/utils"
+	"golang.org/x/sys/unix"
+)
+
+// OpenSigned activates a read-only mapper with mandatory kernel signature
+// verification. The envelope and signature framing must have been validated
+// by the caller.
+func OpenSigned(source, name string, e *erofssigned.Envelope) (uint64, error) {
+	if len(e.Signature) == 0 {
+		return 0, errors.New("signed EROFS requires a signature")
+	}
+	// A thread whose signature key could not be unlinked must not be reused.
+	type result struct {
+		dev uint64
+		err error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		runtime.LockOSThread()
+		id, err := keyring.AddKeyToThreadKeyring("user", name, e.Signature)
+		if err != nil {
+			runtime.UnlockOSThread()
+			ch <- result{err: fmt.Errorf("load dm-verity signature: %w", err)}
+			return
+		}
+		dev, err := openNativeMapper(source, name, name, e)
+		if unlinkErr := keyring.UnlinkKeyFromThreadKeyring(id); unlinkErr != nil {
+			if err == nil {
+				err = CloseSigned(name)
+			}
+			ch <- result{err: errors.Join(err, fmt.Errorf("unlink dm-verity signature: %w", unlinkErr))}
+			return
+		}
+		runtime.UnlockOSThread()
+		ch <- result{dev: dev, err: err}
+	}()
+	r := <-ch
+	return r.dev, r.err
+}
+
+func openNativeMapper(source, name, signatureKey string, e *erofssigned.Envelope) (_ uint64, retErr error) {
+	loop, err := mount.SetupLoop(source, mount.LoopParams{Readonly: true, Autoclear: true})
+	if err != nil {
+		return 0, fmt.Errorf("set up signed EROFS loop: %w", err)
+	}
+	defer func() {
+		if err := loop.Close(); err != nil && retErr != nil {
+			retErr = errors.Join(retErr, fmt.Errorf("close native EROFS loop: %w", err))
+		}
+	}()
+
+	target, err := signedTarget(loop.Name(), signatureKey, e)
+	if err != nil {
+		return 0, err
+	}
+	control, err := dm.Open()
+	if err != nil {
+		return 0, err
+	}
+	defer control.Close()
+	return activateSignedMapper(control, name, target)
+}
+
+func signedTarget(loop, key string, e *erofssigned.Envelope) (dm.Target, error) {
+	root, err := utils.ParseRootHash(e.RootHash)
+	if err != nil {
+		return dm.Target{}, err
+	}
+	params, err := dm.BuildTargetParams(dm.OpenArgs{
+		Version:            1,
+		DataDevice:         loop,
+		HashDevice:         loop,
+		DataBlockSize:      e.DataBlockSize,
+		HashBlockSize:      e.HashBlockSize,
+		DataBlocks:         uint64(e.HashOffset) / uint64(e.DataBlockSize),
+		HashName:           "sha256",
+		RootDigest:         root,
+		Salt:               e.Salt,
+		HashStartBytes:     uint64(e.HashOffset) + uint64(e.HashBlockSize),
+		RootHashSigKeyDesc: key,
+	})
+	return dm.Target{Length: uint64(e.HashOffset) / 512, Type: "verity", Params: params}, err
+}
+
+type signedMapperControl interface {
+	CreateDevice(name string) (uint64, error)
+	LoadTable(name string, targets []dm.Target) error
+	SuspendDevice(name string, suspend bool) error
+	RemoveDevice(name string) error
+}
+
+func activateSignedMapper(control signedMapperControl, name string, target dm.Target) (_ uint64, retErr error) {
+	dev, err := control.CreateDevice(name)
+	if err != nil {
+		// In particular, do not remove or reuse someone else's device on EEXIST.
+		return 0, err
+	}
+	defer func() {
+		if retErr != nil {
+			if err := removeSignedMapper(control, name); err != nil {
+				retErr = errors.Join(retErr, fmt.Errorf("remove native verity mapper: %w", err))
+			}
+		}
+	}()
+	if err := control.LoadTable(name, []dm.Target{target}); err != nil {
+		return 0, fmt.Errorf("load native verity table: %w", err)
+	}
+	if err := control.SuspendDevice(name, false); err != nil {
+		return 0, fmt.Errorf("resume native verity table: %w", err)
+	}
+	return dev, nil
+}
+
+// CloseSigned removes an owned signed mapper even if no device node appeared.
+func CloseSigned(name string) error {
+	control, err := dm.Open()
+	if err != nil {
+		return err
+	}
+	defer control.Close()
+	return removeSignedMapper(control, name)
+}
+
+func removeSignedMapper(control signedMapperControl, name string) error {
+	if err := control.RemoveDevice(name); !errors.Is(err, unix.ENXIO) {
+		return err
+	}
+	return nil
+}

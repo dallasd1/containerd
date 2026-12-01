@@ -230,6 +230,16 @@ func (mm *mountManager) Activate(ctx context.Context, name string, mounts []moun
 			}
 		}
 	}
+	noReuse := false
+	for i, m := range mounts {
+		if !slices.Contains(m.Options, mount.NoReuseOption) {
+			continue
+		}
+		if i >= firstSystemMount || handlers[i] == nil {
+			return mount.ActivationInfo{}, fmt.Errorf("mount %q requires managed activation: %w", m.Type, errdefs.ErrFailedPrecondition)
+		}
+		noReuse = true
+	}
 	// If no mounts are handled here, return not implemented and caller
 	// may just perform system mounts as normal.
 	if firstSystemMount == -1 {
@@ -266,6 +276,9 @@ func (mm *mountManager) Activate(ctx context.Context, name string, mounts []moun
 			// If the mount is fully activated, return already exists
 			// so the caller can reuse the existing mount.
 			if existing.Bucket(bucketKeyActive) != nil {
+				if noReuse || existing.Get(bucketKeyNoReuse) != nil {
+					return fmt.Errorf("mount %q requires a fresh activation but is already active: %w", name, errdefs.ErrFailedPrecondition)
+				}
 				return fmt.Errorf("mount %q: %w", name, errdefs.ErrAlreadyExists)
 			}
 			// The mount bucket exists but was never fully activated
@@ -450,10 +463,16 @@ func (mm *mountManager) Activate(ctx context.Context, name string, mounts []moun
 		mname := fmt.Sprintf(formatMP, ci)
 		var active mount.ActiveMount
 		if h := handlers[i]; h != nil {
+			if slices.Contains(m.Options, mount.NoReuseOption) {
+				m.Options = slices.DeleteFunc(slices.Clone(m.Options), func(option string) bool {
+					return option == mount.NoReuseOption
+				})
+			}
 			active, err = h.Mount(ctx, m, filepath.Join(mm.targets.Name(), targetName, mname), mounted)
 			if err != nil {
 				return mount.ActivationInfo{}, fmt.Errorf("mount handler failed %v: %w", m, err)
 			}
+			noReuse = noReuse || active.NoReuse
 		} else {
 			if err := mm.targets.Mkdir(filepath.Join(targetName, mname), 0700); err != nil {
 				return mount.ActivationInfo{}, err
@@ -516,6 +535,11 @@ func (mm *mountManager) Activate(ctx context.Context, name string, mounts []moun
 		bkt := mbkt.Bucket([]byte(name))
 		if bkt == nil {
 			return fmt.Errorf("missing mount %q bucket: %w", name, errdefs.ErrUnknown)
+		}
+		if noReuse {
+			if err := bkt.Put(bucketKeyNoReuse, []byte{1}); err != nil {
+				return err
+			}
 		}
 
 		abkt, err := bkt.CreateBucket(bucketKeyActive)

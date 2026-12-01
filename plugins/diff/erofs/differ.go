@@ -18,6 +18,7 @@ package erofs
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -33,6 +34,7 @@ import (
 	"github.com/containerd/containerd/v2/core/diff"
 	"github.com/containerd/containerd/v2/core/images"
 	"github.com/containerd/containerd/v2/core/mount"
+	"github.com/containerd/containerd/v2/internal/erofssigned"
 	"github.com/containerd/containerd/v2/internal/erofsutils"
 
 	"github.com/google/uuid"
@@ -53,11 +55,17 @@ type erofsDiff struct {
 	// instead of fully converting the tar to EROFS format
 	enableTarIndex bool
 	// enableDmverity enables formatting layers with dm-verity after creation
-	enableDmverity bool
+	enableDmverity     bool
+	enableSignedNative bool
 }
 
 // DifferOpt is an option for configuring the erofs differ
 type DifferOpt func(d *erofsDiff)
+
+// WithSignedNative enables the draft signed native EROFS format on Linux.
+func WithSignedNative() DifferOpt {
+	return func(d *erofsDiff) { d.enableSignedNative = true }
+}
 
 // WithMkfsOptions sets extra options for mkfs.erofs
 func WithMkfsOptions(opts []string) DifferOpt {
@@ -115,8 +123,13 @@ func (s erofsDiff) Apply(ctx context.Context, desc ocispec.Descriptor, mounts []
 		fastcopy       bool
 	)
 	diffLayerType := desc.MediaType
+	signed := diffLayerType == erofssigned.MediaType
 	native := erofsutils.IsErofsMediaType(diffLayerType)
-	if native {
+	if signed {
+		if !s.enableSignedNative {
+			return emptyDesc, errors.New("signed native EROFS is disabled")
+		}
+	} else if native {
 		base, ext, hasExt := strings.Cut(diffLayerType, "+")
 		// Mimic the OCI layer for EROFS blobs for diff.NewProcessorChain(), so
 		// there is no need to bother with too much unrelated logic for now.
@@ -157,6 +170,9 @@ func (s erofsDiff) Apply(ctx context.Context, desc ocispec.Descriptor, mounts []
 	defer ra.Close()
 
 	layerBlobPath := path.Join(layer, "layer.erofs")
+	if signed {
+		return s.applySigned(desc, content.NewReader(ra), layerBlobPath)
+	}
 	// Allow copy file range when there is an uncompressed native EROFS layer
 	if fastcopy {
 		f, err := os.Create(layerBlobPath)
@@ -167,6 +183,9 @@ func (s erofsDiff) Apply(ctx context.Context, desc ocispec.Descriptor, mounts []
 		f.Close()
 		if err != nil {
 			return emptyDesc, err
+		}
+		if err := rejectSignedUnderPlain(layerBlobPath); err != nil {
+			return emptyDesc, errors.Join(err, os.Remove(layerBlobPath))
 		}
 		log.G(ctx).WithField("path", layerBlobPath).Debug("Applied layer with uncompressed EROFS blob")
 		return desc, nil
@@ -200,6 +219,9 @@ func (s erofsDiff) Apply(ctx context.Context, desc ocispec.Descriptor, mounts []
 		f.Close()
 		if err != nil {
 			return emptyDesc, err
+		}
+		if err := rejectSignedUnderPlain(layerBlobPath); err != nil {
+			return emptyDesc, errors.Join(err, os.Remove(layerBlobPath))
 		}
 		log.G(ctx).WithField("path", layerBlobPath).Debug("Applied layer with compressed EROFS blob")
 	} else if s.enableTarIndex {
