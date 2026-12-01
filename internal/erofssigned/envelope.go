@@ -23,6 +23,8 @@ const (
 	Marker      = ".signed"
 	TrailerSize = 96
 
+	AuditFallbackOption = "X-containerd.erofs.signed-ipe-audit"
+
 	dataAlignment = 4096
 	superOffset   = 1024
 	legacyV2      = "EROFSVS2"

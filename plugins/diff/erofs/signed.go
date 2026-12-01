@@ -50,7 +50,9 @@ func (s erofsDiff) applySigned(desc ocispec.Descriptor, r io.Reader, path string
 	if n != desc.Size || d.Digest() != desc.Digest {
 		return emptyDesc, errors.New("signed EROFS: layer digest or size mismatch")
 	}
-	if _, err := erofssigned.Read(f, n); err != nil {
+	// Intake checks identity and layout. The snapshotter and mount handler
+	// decide whether a malformed signature may be observed in IPE audit mode.
+	if _, err := erofssigned.ReadLayout(f, n); err != nil {
 		return emptyDesc, err
 	}
 	if err := f.Sync(); err != nil {

@@ -46,14 +46,34 @@ needs a Linux EROFS driver, loop and device-mapper support (including
 and a signer trusted by the kernel's configured dm-verity verification keyring.
 The handler uses one fresh read-only mapper per backing mount with
 `root_hash_sig_key_desc`; it checks the mapper identity and reads the superblock
-through that mapper before mounting. Signature rejections, missing support,
-and block verification failures fail closed.
+through that mapper before mounting. Outside active IPE audit mode, signature
+rejections fail closed. Missing support and block verification failures are
+errors in any mode.
 No IPE policy or trust enrollment is supplied by the prototype.
+
+On nodes already running an active IPE policy in audit mode (`enforce=0`),
+containerd automatically allows IPE to audit executions from layers whose
+signature is malformed or rejected. A malformed outer DER
+wrapper is not sent to the kernel. Otherwise, only `EBADMSG`, `ENOKEY`, or
+`EKEYREJECTED` from loading the signed table is eligible, after successful
+cleanup. The fallback uses the same root hash in a fresh read-only dm-verity
+mapper without a signature descriptor. It preserves block integrity against
+that root hash but does not authenticate it or grant `dmverity_signature=TRUE`.
+
+The differ checks the entire blob's digest and the envelope layout before
+storing it; a malformed signature can be retained as opaque bytes, but a
+strict snapshot still rejects malformed signature framing. Invalid envelope
+geometry, missing signature bytes, block verification failures, missing
+audit state, and enforcing IPE do not permit unsigned mounts. There is no
+raw-file, tar, or overlayfs fallback.
 
 The 2.3 mount manager gives each distinct activation a private mount target
 and does not share backing mounts by spec. It refuses to reuse an active name
 if either activation requires a signed mount, including after daemon restart.
 Delete the prior task/activation before starting a replacement with that name.
+Audit state is rechecked before the retry and again immediately before
+mounting; this does not synchronize with IPE policy changes or retire existing mounts. Drain and recreate
+audit-only workloads before relying on signer enforcement after a mode change.
 Drain signed workloads before rolling back to a daemon without this support.
 Ordinary EROFS layers and the overlayfs snapshotter are unchanged.
 

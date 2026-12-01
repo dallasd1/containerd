@@ -876,6 +876,18 @@ func TestMountsWithSignedParent(t *testing.T) {
 	require.Contains(t, mounts[2].Options, "lowerdir={{ overlay 0 1 }}")
 }
 
+func TestSignedMountAuditOption(t *testing.T) {
+	const source = "../../../internal/erofssigned/testdata/prism-native.erofs"
+	s := &snapshotter{inIPEAuditMode: func() bool { return true }}
+	m, err := s.createErofsMount(source)
+	require.NoError(t, err)
+	require.Contains(t, m.Options, erofssigned.AuditFallbackOption)
+	s.inIPEAuditMode = func() bool { return false }
+	m, err = s.createErofsMount(source)
+	require.NoError(t, err)
+	require.NotContains(t, m.Options, erofssigned.AuditFallbackOption)
+}
+
 // TestMountsWithMergedFsMetaOnTopParent covers the case where the merged
 // fsmeta is valid for the topmost parent, so it is the only lower. Since
 // overlayfs rejects a lowerdir with no upperdir, this collapses to a plain

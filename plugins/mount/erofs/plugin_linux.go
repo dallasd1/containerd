@@ -34,6 +34,7 @@ import (
 	"github.com/containerd/containerd/v2/core/mount"
 	"github.com/containerd/containerd/v2/internal/dmverity"
 	"github.com/containerd/containerd/v2/internal/fsmount"
+	"github.com/containerd/containerd/v2/internal/ipe"
 	"github.com/containerd/containerd/v2/plugins"
 	"github.com/containerd/errdefs"
 
@@ -62,11 +63,13 @@ func (h *erofsMountHandler) Mount(ctx context.Context, m mount.Mount, mp string,
 		if err := os.MkdirAll(mp, 0700); err != nil {
 			return mount.ActiveMount{}, err
 		}
-		return mountSigned(m, mp, envelope, signedMountOps{
-			activate: dmverity.OpenSigned,
-			open:     openSignedDevice,
-			close:    dmverity.CloseSigned,
-			mount:    doMount,
+		return mountSigned(ctx, m, mp, envelope, signedMountOps{
+			activate:  dmverity.OpenSigned,
+			integrity: dmverity.OpenNativeIntegrity,
+			audit:     ipe.InAuditMode,
+			open:      openSignedDevice,
+			close:     dmverity.CloseSigned,
+			mount:     doMount,
 		})
 	}
 
