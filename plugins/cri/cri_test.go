@@ -20,6 +20,7 @@ import (
 	"context"
 	"testing"
 
+	criconfig "github.com/containerd/containerd/v2/internal/cri/config"
 	"github.com/containerd/containerd/v2/plugins"
 	"github.com/stretchr/testify/assert"
 )
@@ -65,4 +66,16 @@ func TestCRIGRPCServerConfigMigration(t *testing.T) {
 	for k, v := range src {
 		assert.Equal(t, v, dst[k])
 	}
+}
+
+func TestValidateRuntimePlatforms(t *testing.T) {
+	runtimes := map[string]criconfig.Runtime{"existing-runtime": {}}
+
+	assert.NoError(t, validateRuntimePlatforms(runtimes, nil))
+	assert.NoError(t, validateRuntimePlatforms(runtimes, map[string]criconfig.ImagePlatform{
+		"existing-runtime": {},
+	}))
+	assert.ErrorContains(t, validateRuntimePlatforms(runtimes, map[string]criconfig.ImagePlatform{
+		"runtime-not-exists": {},
+	}), `runtime_platforms "runtime-not-exists" is not a configured runtime handler`)
 }
