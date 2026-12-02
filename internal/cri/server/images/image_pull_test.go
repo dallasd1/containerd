@@ -23,11 +23,16 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	runtime "k8s.io/cri-api/pkg/apis/runtime/v1"
 
+	"github.com/containerd/errdefs"
 	"github.com/containerd/platforms"
 
+	containerd "github.com/containerd/containerd/v2/client"
+	ctrdimages "github.com/containerd/containerd/v2/core/images"
 	"github.com/containerd/containerd/v2/core/transfer"
+	transferimage "github.com/containerd/containerd/v2/core/transfer/image"
 	"github.com/containerd/containerd/v2/internal/cri/annotations"
 	criconfig "github.com/containerd/containerd/v2/internal/cri/config"
 	"github.com/containerd/containerd/v2/internal/cri/labels"
@@ -375,15 +380,19 @@ func TestEncryptedImagePullOpts(t *testing.T) {
 	}
 }
 
-func TestSnapshotterFromPodSandboxConfig(t *testing.T) {
+func TestResolveRequestRuntimeHandler(t *testing.T) {
 	defaultSnapshotter := "native"
 	runtimeSnapshotter := "devmapper"
+	signedPlatform, err := platforms.Parse("linux(+erofs-signed)/amd64")
+	require.NoError(t, err)
 	tests := []struct {
 		desc                string
 		podSandboxConfig    *runtime.PodSandboxConfig
 		runtimeHandler      string
 		expectedSnapshotter string
 		expectedErr         bool
+		defaultRuntime      string
+		expectedPlatform    *ocispec.Platform
 	}{
 		{
 			desc:                "should return default snapshotter for nil podSandboxConfig",
@@ -397,15 +406,34 @@ func TestSnapshotterFromPodSandboxConfig(t *testing.T) {
 			expectedSnapshotter: defaultSnapshotter,
 		},
 		{
-			desc:                "should return default snapshotter for runtime not found",
-			podSandboxConfig:    &runtime.PodSandboxConfig{},
-			runtimeHandler:      "runtime-not-exists",
-			expectedSnapshotter: defaultSnapshotter,
+			desc:             "should reject an unknown explicit runtime",
+			podSandboxConfig: &runtime.PodSandboxConfig{},
+			runtimeHandler:   "runtime-not-exists",
+			expectedErr:      true,
+		},
+		{
+			desc:                "should use configured default runtime even without sandbox config",
+			defaultRuntime:      "existing-runtime",
+			expectedSnapshotter: runtimeSnapshotter,
+			expectedPlatform:    &signedPlatform,
 		},
 		{
 			desc:                "should return snapshotter for existing runtime",
 			podSandboxConfig:    &runtime.PodSandboxConfig{},
 			runtimeHandler:      "existing-runtime",
+			expectedSnapshotter: runtimeSnapshotter,
+			expectedPlatform:    &signedPlatform,
+		},
+		{
+			desc:                "should honor explicit runtime handler with nil podSandboxConfig",
+			runtimeHandler:      "existing-runtime",
+			expectedSnapshotter: runtimeSnapshotter,
+			expectedPlatform:    &signedPlatform,
+		},
+		{
+			desc:                "should resolve default runtime handler without configured platform",
+			podSandboxConfig:    &runtime.PodSandboxConfig{},
+			defaultRuntime:      "snapshotter-only",
 			expectedSnapshotter: runtimeSnapshotter,
 		},
 		{
@@ -417,6 +445,7 @@ func TestSnapshotterFromPodSandboxConfig(t *testing.T) {
 			},
 			runtimeHandler:      "",
 			expectedSnapshotter: runtimeSnapshotter,
+			expectedPlatform:    &signedPlatform,
 		},
 		{
 			desc: "should prefer runtimeHandler parameter over annotation",
@@ -427,6 +456,7 @@ func TestSnapshotterFromPodSandboxConfig(t *testing.T) {
 			},
 			runtimeHandler:      "existing-runtime",
 			expectedSnapshotter: runtimeSnapshotter,
+			expectedPlatform:    &signedPlatform,
 		},
 		{
 			desc: "should return default when annotation has unknown runtime and runtimeHandler is empty",
@@ -444,17 +474,170 @@ func TestSnapshotterFromPodSandboxConfig(t *testing.T) {
 		t.Run(tt.desc, func(t *testing.T) {
 			cri, _ := newTestCRIService()
 			cri.config.Snapshotter = defaultSnapshotter
+			cri.UpdateDefaultRuntimeName(tt.defaultRuntime)
 			cri.runtimePlatforms["existing-runtime"] = ImagePlatform{
-				Platform:    platforms.DefaultSpec(),
+				Platform:    &signedPlatform,
 				Snapshotter: runtimeSnapshotter,
 			}
-			snapshotter, err := cri.snapshotterFromPodSandboxConfig(context.Background(), "test-image", tt.podSandboxConfig, tt.runtimeHandler)
-			assert.Equal(t, tt.expectedSnapshotter, snapshotter)
+			cri.runtimePlatforms["snapshotter-only"] = ImagePlatform{Snapshotter: runtimeSnapshotter}
+			resolved, err := cri.resolveRequestRuntimeHandler(context.Background(), tt.podSandboxConfig, tt.runtimeHandler)
 			if tt.expectedErr {
-				assert.Error(t, err)
+				assert.ErrorIs(t, err, errdefs.ErrInvalidArgument)
+				return
 			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.expectedSnapshotter, resolved.Snapshotter)
+			assert.Equal(t, tt.expectedPlatform, resolved.Platform)
 		})
 	}
+}
+
+func TestPullImageRuntimeHandler(t *testing.T) {
+	cri, _ := newTestCRIService()
+
+	_, err := cri.PullImage(context.Background(), "test-image", nil, nil, "runtime-not-exists", "")
+	assert.ErrorIs(t, err, errdefs.ErrInvalidArgument)
+}
+
+func TestRuntimeHandlerPullBackends(t *testing.T) {
+	platform := ocispec.Platform{
+		OS:           "windows",
+		Architecture: "amd64",
+		OSVersion:    "10.0.20348",
+		OSFeatures:   []string{"win32k"},
+	}
+
+	t.Run("local pull", func(t *testing.T) {
+		client := &pullTestClient{
+			pull: func(_ context.Context, _ string, opts ...containerd.RemoteOpt) (containerd.Image, error) {
+				remote := &containerd.RemoteContext{}
+				for _, opt := range opts {
+					require.NoError(t, opt(nil, remote))
+				}
+				require.Equal(t, "native", remote.Snapshotter)
+				require.True(t, remote.PlatformMatcher.Match(platform))
+				return nil, errdefs.ErrUnavailable
+			},
+		}
+		c := &CRIImageService{
+			client: client,
+			config: criconfig.ImageConfig{DisableSnapshotAnnotations: true},
+		}
+
+		_, err := c.pullImageWithLocalPull(context.Background(), "example.com/test:latest", nil, "native", &platform, nil, time.Minute)
+		require.ErrorIs(t, err, errdefs.ErrUnavailable)
+	})
+
+	t.Run("transfer pull", func(t *testing.T) {
+		transferrer := &pullTestTransferrer{
+			transfer: func(_ context.Context, _, destination any, _ ...transfer.Opt) error {
+				store := destination.(*transferimage.Store)
+				require.Equal(t, []ocispec.Platform{platform}, store.Platforms())
+				require.Equal(t, platform, store.UnpackPlatforms()[0].Platform)
+				require.Equal(t, "native", store.UnpackPlatforms()[0].Snapshotter)
+				return nil
+			},
+		}
+		client := &pullTestClient{
+			getImageWithPlatform: func(_ context.Context, ref string, matcher platforms.MatchComparer) (containerd.Image, error) {
+				require.True(t, matcher.Match(platform))
+				return containerd.NewImageWithPlatform(&containerd.Client{}, ctrdimages.Image{Name: ref}, matcher), nil
+			},
+		}
+		c := &CRIImageService{client: client, transferrer: transferrer}
+
+		image, err := c.pullImageWithTransferService(context.Background(), "example.com/test:latest", nil, "native", &platform, nil, time.Minute)
+		require.NoError(t, err)
+		require.True(t, image.Platform().Match(platform))
+	})
+
+	for _, override := range []string{"", "overlayfs"} {
+		name, snapshotter := "unsupported unpack", "native"
+		if override != "" {
+			name, snapshotter = "unsupported unpack with snapshotter override", override
+		}
+		t.Run(name, func(t *testing.T) {
+			localCalled := false
+			client := &pullTestClient{
+				pull: func(_ context.Context, _ string, opts ...containerd.RemoteOpt) (containerd.Image, error) {
+					localCalled = true
+					remote := &containerd.RemoteContext{}
+					for _, opt := range opts {
+						require.NoError(t, opt(nil, remote))
+					}
+					require.Equal(t, snapshotter, remote.Snapshotter)
+					require.Equal(t, platforms.FormatAll(platform), remote.Labels[labels.ImagePlatformLabelKey])
+					return nil, errdefs.ErrUnavailable
+				},
+			}
+			transferrer := &pullTestTransferrer{
+				supportsUnpack: func(p ocispec.Platform, name string) bool {
+					require.Equal(t, platform, p)
+					require.Equal(t, snapshotter, name)
+					return false
+				},
+				transfer: func(context.Context, any, any, ...transfer.Opt) error {
+					t.Fatal("transfer should not be called")
+					return nil
+				},
+			}
+			c := &CRIImageService{
+				client:           client,
+				transferrer:      transferrer,
+				runtimePlatforms: map[string]ImagePlatform{"native": {Snapshotter: "native", Platform: &platform}},
+				config:           criconfig.ImageConfig{ImagePullProgressTimeout: "1m", DisableSnapshotAnnotations: true},
+			}
+
+			_, err := c.PullImage(context.Background(), "example.com/test:latest", nil, nil, "native", override)
+			require.ErrorIs(t, err, errdefs.ErrUnavailable)
+			require.True(t, localCalled)
+		})
+	}
+}
+
+func TestPersistedImagePlatform(t *testing.T) {
+	platform := ocispec.Platform{
+		OS:           "windows",
+		Architecture: "amd64",
+		OSVersion:    "10.0.20348",
+		OSFeatures:   []string{"win32k"},
+	}
+	ref := "example.com/test:latest"
+	image := containerd.NewImage(&containerd.Client{}, ctrdimages.Image{
+		Name:   ref,
+		Labels: map[string]string{labels.ImagePlatformLabelKey: platforms.FormatAll(platform)},
+	})
+
+	t.Run("event update", func(t *testing.T) {
+		client := &pullTestClient{
+			getImage: func(context.Context, string) (containerd.Image, error) {
+				return image, nil
+			},
+			getImageWithPlatform: func(_ context.Context, _ string, matcher platforms.MatchComparer) (containerd.Image, error) {
+				require.True(t, matcher.Match(platform))
+				return nil, errdefs.ErrUnavailable
+			},
+		}
+		c := &CRIImageService{client: client}
+		require.ErrorIs(t, c.UpdateImage(context.Background(), ref), errdefs.ErrUnavailable)
+	})
+
+	t.Run("recovery", func(t *testing.T) {
+		called := false
+		client := &pullTestClient{
+			listImages: func(context.Context, ...string) ([]containerd.Image, error) {
+				return []containerd.Image{image}, nil
+			},
+			getImageWithPlatform: func(_ context.Context, _ string, matcher platforms.MatchComparer) (containerd.Image, error) {
+				assert.True(t, matcher.Match(platform))
+				called = true
+				return nil, errdefs.ErrUnavailable
+			},
+		}
+		c := &CRIImageService{client: client}
+		require.NoError(t, c.CheckImages(context.Background()))
+		require.True(t, called)
+	})
 }
 
 func TestImageGetLabels(t *testing.T) {
@@ -512,6 +695,48 @@ func TestImageGetLabels(t *testing.T) {
 
 		})
 	}
+}
+
+type pullTestClient struct {
+	listImages           func(context.Context, ...string) ([]containerd.Image, error)
+	getImage             func(context.Context, string) (containerd.Image, error)
+	pull                 func(context.Context, string, ...containerd.RemoteOpt) (containerd.Image, error)
+	getImageWithPlatform func(context.Context, string, platforms.MatchComparer) (containerd.Image, error)
+}
+
+func (c *pullTestClient) ListImages(ctx context.Context, filters ...string) ([]containerd.Image, error) {
+	if c.listImages != nil {
+		return c.listImages(ctx, filters...)
+	}
+	return nil, nil
+}
+
+func (c *pullTestClient) GetImage(ctx context.Context, ref string) (containerd.Image, error) {
+	if c.getImage != nil {
+		return c.getImage(ctx, ref)
+	}
+	return nil, errdefs.ErrNotImplemented
+}
+
+func (c *pullTestClient) GetImageWithPlatform(ctx context.Context, ref string, platform platforms.MatchComparer) (containerd.Image, error) {
+	return c.getImageWithPlatform(ctx, ref, platform)
+}
+
+func (c *pullTestClient) Pull(ctx context.Context, ref string, opts ...containerd.RemoteOpt) (containerd.Image, error) {
+	return c.pull(ctx, ref, opts...)
+}
+
+type pullTestTransferrer struct {
+	transfer       func(context.Context, any, any, ...transfer.Opt) error
+	supportsUnpack func(ocispec.Platform, string) bool
+}
+
+func (t *pullTestTransferrer) Transfer(ctx context.Context, source, destination any, opts ...transfer.Opt) error {
+	return t.transfer(ctx, source, destination, opts...)
+}
+
+func (t *pullTestTransferrer) SupportsUnpack(_ context.Context, platform ocispec.Platform, snapshotter string) bool {
+	return t.supportsUnpack(platform, snapshotter)
 }
 
 func TestTransferProgressReporter(t *testing.T) {
