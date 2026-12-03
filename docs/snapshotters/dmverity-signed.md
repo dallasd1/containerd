@@ -122,3 +122,10 @@ does not install an IPE policy or enroll keys.
 
 Signed-layer verification is not an image admission policy. Unsigned OCI
 images remain supported, and ordinary EROFS and overlayfs paths are unchanged.
+
+## ACL IPE audit fallback
+
+When an IPE policy is active in audit mode, an eligible kernel signature
+rejection can retry with block integrity verification only. The retry requires
+successful cleanup of the first mapper. It does not verify signer trust;
+missing kernel support and block verification errors still stop the mount.

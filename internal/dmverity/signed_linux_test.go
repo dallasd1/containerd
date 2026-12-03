@@ -4,11 +4,13 @@
 package dmverity
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
 	"github.com/containerd/go-dmverity/pkg/dm"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 )
 
 func TestSignedTarget(t *testing.T) {
@@ -68,4 +70,18 @@ func TestOpenSignedRequiresSignatureAndName(t *testing.T) {
 	require.ErrorContains(t, err, "requires a signature")
 	_, err = OpenSigned("", "", "", DmverityOptions{}, []byte{1})
 	require.ErrorContains(t, err, "invalid signed dm-verity mapper name")
+}
+
+func TestSignedTableLoadRejection(t *testing.T) {
+	for _, errno := range []error{unix.ENOKEY, unix.EKEYREJECTED, unix.EBADMSG} {
+		err := tableLoadError(errno, true)
+		require.True(t, IsSignatureRejection(err))
+		require.ErrorIs(t, err, errno)
+		require.False(t, IsSignatureRejection(tableLoadError(errno, false)))
+		require.False(t, IsSignatureRejection(errors.Join(err, unix.EBUSY)))
+		require.False(t, IsSignatureRejection(errors.Join(err, unix.EPERM)))
+	}
+	for _, errno := range []error{unix.EINVAL, unix.EIO, unix.ENOMEM} {
+		require.False(t, IsSignatureRejection(tableLoadError(errno, true)))
+	}
 }
