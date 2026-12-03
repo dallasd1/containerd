@@ -7,7 +7,9 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -16,12 +18,17 @@ import (
 	"github.com/containerd/containerd/v2/internal/dmverity"
 	"github.com/containerd/containerd/v2/internal/erofssigned"
 	"github.com/containerd/containerd/v2/internal/ipe"
+	"github.com/containerd/continuity"
 	"github.com/containerd/log"
 	"github.com/google/uuid"
+	"github.com/moby/sys/mountinfo"
 	"golang.org/x/sys/unix"
 )
 
-const signedMapperPrefix = "containerd-erofs-signed-"
+const (
+	signedMapperPrefix = "containerd-erofs-signed-"
+	mapperRecord       = ".signed-verity-uuid"
+)
 
 // inspectSignedMount returns the parsed envelope for a signed source, or nil
 // for an ordinary layer. It rejects missing required envelopes, conflicting
@@ -62,9 +69,11 @@ func inspectSignedMount(m mount.Mount) (*erofssigned.Envelope, error) {
 
 // mountSigned attempts signature verification before considering IPE audit fallback.
 func mountSigned(m mount.Mount, mp string, e *erofssigned.Envelope) (_ mount.ActiveMount, retErr error) {
-	// The containerd-erofs- prefix enables normal unmount cleanup. The UUID
-	// keeps each signed activation on a fresh mapper.
-	mapperName := signedMapperPrefix + uuid.NewString()
+	mapperUUID, err := recordMapperUUID(mp)
+	if err != nil {
+		return mount.ActiveMount{}, err
+	}
+	mapperName := signedMapperPrefix + mapperUUID
 	verityOpts := dmverity.DmverityOptions{
 		NoSuperblock:  true,
 		DataBlocks:    uint64(e.HashOffset) / uint64(e.DataBlockSize),
@@ -73,7 +82,7 @@ func mountSigned(m mount.Mount, mp string, e *erofssigned.Envelope) (_ mount.Act
 		HashBlockSize: e.HashBlockSize,
 		Salt:          hex.EncodeToString(e.Salt),
 	}
-	expectedDeviceNumber, err := dmverity.OpenSigned(m.Source, mapperName, e.RootHash, verityOpts, e.Signature)
+	expectedDeviceNumber, err := dmverity.OpenSigned(m.Source, mapperName, mapperUUID, e.RootHash, verityOpts, e.Signature)
 	var signatureRejection error
 	if err != nil {
 		// Retry without the signature only after a signature rejection in IPE audit mode.
@@ -81,15 +90,20 @@ func mountSigned(m mount.Mount, mp string, e *erofssigned.Envelope) (_ mount.Act
 			return mount.ActiveMount{}, err
 		}
 		signatureRejection = err
-		mapperName = signedMapperPrefix + "audit-" + uuid.NewString()
-		expectedDeviceNumber, err = dmverity.OpenIntegrity(m.Source, mapperName, e.RootHash, verityOpts)
+		// The first UUID remains recorded until its mapper is gone.
+		mapperUUID, err = recordMapperUUID(mp)
+		if err != nil {
+			return mount.ActiveMount{}, errors.Join(signatureRejection, err)
+		}
+		mapperName = signedMapperPrefix + "audit-" + mapperUUID
+		expectedDeviceNumber, err = dmverity.OpenIntegrity(m.Source, mapperName, mapperUUID, e.RootHash, verityOpts)
 		if err != nil {
 			return mount.ActiveMount{}, errors.Join(signatureRejection, fmt.Errorf("activate audit-only EROFS integrity mapper: %w", err))
 		}
 	}
 	defer func() {
 		if retErr != nil {
-			retErr = errors.Join(retErr, signatureRejection, dmverity.CloseSigned(mapperName))
+			retErr = errors.Join(retErr, signatureRejection, dmverity.CloseSignedMapper(mapperUUID))
 		}
 	}()
 	mapperPath := dmverity.DevicePath(mapperName)
@@ -110,6 +124,56 @@ func mountSigned(m mount.Mount, mp string, e *erofssigned.Envelope) (_ mount.Act
 		log.L.WithError(signatureRejection).WithField("source", m.Source).Warn("mounted signed EROFS for IPE audit without signer trust")
 	}
 	return mount.ActiveMount{Mount: verifiedMount, MountPoint: mp, MountedAt: &t}, nil
+}
+
+func recordMapperUUID(mp string) (string, error) {
+	id := uuid.NewString()
+	if err := continuity.AtomicWriteFile(filepath.Join(mp, mapperRecord), []byte(id), 0600); err != nil {
+		return "", fmt.Errorf("record signed EROFS mapper UUID: %w", err)
+	}
+	return id, nil
+}
+
+// readSignedMapperUUID lets cleanup identify a mapper even if containerd crashed
+// before mounting it. A mounted layer hides the ownership record, so read it
+// only from an unmounted target. A missing record returns an empty string.
+func readSignedMapperUUID(mp string) (string, error) {
+	mounted, err := mountinfo.Mounted(mp)
+	switch {
+	case os.IsNotExist(err):
+		return "", nil
+	case err != nil:
+		return "", err
+	case mounted:
+		return "", fmt.Errorf("EROFS target %q is still mounted", mp)
+	}
+	path := filepath.Join(mp, mapperRecord)
+	f, err := os.OpenFile(path, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "", nil
+		}
+		return "", fmt.Errorf("open signed EROFS mapper record: %w", err)
+	}
+	defer f.Close()
+
+	if st, err := f.Stat(); err != nil {
+		return "", err
+	} else if !st.Mode().IsRegular() {
+		return "", fmt.Errorf("invalid signed EROFS mapper record %q", path)
+	}
+	// Read one extra byte so a valid UUID followed by trailing data is rejected.
+	const uuidLen = 36
+	b, err := io.ReadAll(io.LimitReader(f, uuidLen+1))
+	if err != nil {
+		return "", fmt.Errorf("read signed EROFS mapper UUID: %w", err)
+	}
+	text := string(b)
+	id, err := uuid.Parse(text)
+	if err != nil || id.Version() != 4 || id.Variant() != uuid.RFC4122 || id.String() != text {
+		return "", fmt.Errorf("invalid signed EROFS mapper UUID in %q", path)
+	}
+	return text, nil
 }
 
 // openMapperDevice waits for the device node and checks that the opened file
