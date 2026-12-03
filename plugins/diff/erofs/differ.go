@@ -18,6 +18,7 @@ package erofs
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -33,6 +34,7 @@ import (
 	"github.com/containerd/containerd/v2/core/diff"
 	"github.com/containerd/containerd/v2/core/images"
 	"github.com/containerd/containerd/v2/core/mount"
+	"github.com/containerd/containerd/v2/internal/erofssigned"
 	"github.com/containerd/containerd/v2/internal/erofsutils"
 
 	"github.com/google/uuid"
@@ -54,6 +56,8 @@ type erofsDiff struct {
 	enableTarIndex bool
 	// enableDmverity enables formatting layers with dm-verity after creation
 	enableDmverity bool
+	// enableSignedDmverity accepts native layers with embedded dm-verity data.
+	enableSignedDmverity bool
 }
 
 // DifferOpt is an option for configuring the erofs differ
@@ -77,6 +81,13 @@ func WithTarIndexMode() DifferOpt {
 func WithDmverity() DifferOpt {
 	return func(d *erofsDiff) {
 		d.enableDmverity = true
+	}
+}
+
+// WithSignedDmverity enables ingestion of native EROFS layers with embedded dm-verity data.
+func WithSignedDmverity() DifferOpt {
+	return func(d *erofsDiff) {
+		d.enableSignedDmverity = true
 	}
 }
 
@@ -115,8 +126,14 @@ func (s erofsDiff) Apply(ctx context.Context, desc ocispec.Descriptor, mounts []
 		fastcopy       bool
 	)
 	diffLayerType := desc.MediaType
+	signed := diffLayerType == erofssigned.LayerMediaType
 	native := erofsutils.IsErofsMediaType(diffLayerType)
-	if native {
+	if signed {
+		if !s.enableSignedDmverity {
+			// Signed dmverity layers are not allowed if the differ is not configured to handle them.
+			return emptyDesc, fmt.Errorf("signed native EROFS is disabled")
+		}
+	} else if native {
 		base, ext, hasExt := strings.Cut(diffLayerType, "+")
 		// Mimic the OCI layer for EROFS blobs for diff.NewProcessorChain(), so
 		// there is no need to bother with too much unrelated logic for now.
@@ -168,8 +185,15 @@ func (s erofsDiff) Apply(ctx context.Context, desc ocispec.Descriptor, mounts []
 		if err != nil {
 			return emptyDesc, err
 		}
+		// Reject signed layers that are declared as unsigned EROFS blobs
+		if err := rejectSignedEnvelopeOnPlainEROFSPath(layerBlobPath); err != nil {
+			return emptyDesc, errors.Join(err, os.Remove(layerBlobPath))
+		}
 		log.G(ctx).WithField("path", layerBlobPath).Debug("Applied layer with uncompressed EROFS blob")
 		return desc, nil
+	}
+	if signed {
+		return s.applySigned(desc, content.NewReader(ra), layerBlobPath)
 	}
 
 	processor := diff.NewProcessorChain(diffLayerType, content.NewReader(ra))
@@ -200,6 +224,10 @@ func (s erofsDiff) Apply(ctx context.Context, desc ocispec.Descriptor, mounts []
 		f.Close()
 		if err != nil {
 			return emptyDesc, err
+		}
+		// Reject mislabeled signed blobs after decompression.
+		if err := rejectSignedEnvelopeOnPlainEROFSPath(layerBlobPath); err != nil {
+			return emptyDesc, errors.Join(err, os.Remove(layerBlobPath))
 		}
 		log.G(ctx).WithField("path", layerBlobPath).Debug("Applied layer with compressed EROFS blob")
 	} else if s.enableTarIndex {

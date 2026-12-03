@@ -17,6 +17,7 @@
 package plugin
 
 import (
+	"runtime"
 	"testing"
 
 	"github.com/containerd/platforms"
@@ -30,7 +31,7 @@ import (
 // therefore match both plain default-platform images and converter-stamped
 // native erofs images.
 func TestSnapshotterPlatforms(t *testing.T) {
-	matcher := platforms.Any(snapshotterPlatforms()...)
+	matcher := platforms.Any(snapshotterPlatforms("")...)
 
 	if p := platforms.DefaultSpec(); !matcher.Match(p) {
 		t.Errorf("advertised platforms do not match the default platform %s", platforms.FormatAll(p))
@@ -42,5 +43,13 @@ func TestSnapshotterPlatforms(t *testing.T) {
 	stamped.OSFeatures = []string{"erofs"}
 	if !matcher.Match(stamped) {
 		t.Errorf("advertised platforms do not match the erofs converter's stamped platform %s", platforms.FormatAll(stamped))
+	}
+
+	stamped.OSFeatures = []string{"erofs-signed"}
+	for _, mode := range []string{"", "auto", "on", "off"} {
+		got := platforms.Any(snapshotterPlatforms(mode)...).Match(stamped)
+		if want := runtime.GOOS == "linux" && mode != "off"; got != want {
+			t.Errorf("signed EROFS platform with dmverity_mode=%q: got %t, want %t", mode, got, want)
+		}
 	}
 }
