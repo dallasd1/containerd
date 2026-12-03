@@ -280,6 +280,13 @@ automatically reads all parameters from the superblock, ensuring that any corrup
 or tampering will be detected at read time. The dm-verity device is then mounted as
 the backing layer in the OverlayFS stack
 
+### Signed dm-verity layers
+
+Signed dm-verity layers carry their dm-verity metadata and signature in the
+layer blob instead of using the locally generated `.dmverity` sidecar. See
+[Signed dm-verity layers](./dmverity-signed.md) for the format, configuration, and
+kernel signature-verification requirements.
+
 ## How It Works
 
 For each layer, the EROFS snapshotter prepares a directory containing the
