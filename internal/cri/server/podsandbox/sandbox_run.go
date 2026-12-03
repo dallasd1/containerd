@@ -37,13 +37,13 @@ import (
 	criconfig "github.com/containerd/containerd/v2/internal/cri/config"
 	crilabels "github.com/containerd/containerd/v2/internal/cri/labels"
 	customopts "github.com/containerd/containerd/v2/internal/cri/opts"
+	criimages "github.com/containerd/containerd/v2/internal/cri/server/images"
 	"github.com/containerd/containerd/v2/internal/cri/server/podsandbox/types"
 	sandboxstore "github.com/containerd/containerd/v2/internal/cri/store/sandbox"
 	ctrdutil "github.com/containerd/containerd/v2/internal/cri/util"
 	containerdio "github.com/containerd/containerd/v2/pkg/cio"
 	"github.com/containerd/containerd/v2/pkg/deprecation"
 	"github.com/containerd/errdefs"
-	dockerref "github.com/distribution/reference"
 )
 
 func init() {
@@ -79,13 +79,13 @@ func (c *Controller) Start(ctx context.Context, id string) (cin sandbox.Controll
 	)
 
 	sandboxImage := c.getSandboxImageName()
-	normalized, err := dockerref.ParseDockerRef(sandboxImage)
+	image, err := c.imageService.LocalResolve(sandboxImage)
 	if err != nil {
-		return cin, fmt.Errorf("failed to parse image reference %q: %w", sandboxImage, err)
+		return cin, fmt.Errorf("failed to resolve sandbox image %q: %w", sandboxImage, err)
 	}
-	pauseImage, err := c.client.GetImage(ctx, normalized.String())
+	pauseImage, err := criimages.ResolveImageForConfig(ctx, c.client, image)
 	if err != nil {
-		return cin, fmt.Errorf("failed to get sandbox image %q: %w", normalized.String(), err)
+		return cin, fmt.Errorf("failed to select sandbox image %q: %w", sandboxImage, err)
 	}
 
 	// Get the image spec from containerd image

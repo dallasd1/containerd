@@ -92,13 +92,16 @@ func (c *criService) mutateImageMount(
 	if err != nil {
 		return fmt.Errorf("failed to resolve image %q: %w", ref, err)
 	}
-	containerdImage, err := c.toContainerdImage(ctx, image)
+	if len(image.References) == 0 {
+		return fmt.Errorf("invalid image with no reference %q", image.ID)
+	}
+	record, err := c.client.ImageService().Get(ctx, image.References[0])
 	if err != nil {
 		return fmt.Errorf("failed to get image from containerd %q: %w", image.ID, err)
 	}
 
-	// This is a digest of the manifest
-	imageID := containerdImage.Target().Digest.Encoded()
+	// Keep the stored target digest as the image-volume key.
+	imageID := record.Target.Digest.Encoded()
 
 	target := c.getImageVolumeHostPath(sandboxID, imageID)
 

@@ -17,6 +17,8 @@
 package podsandbox
 
 import (
+	"context"
+	"errors"
 	goruntime "runtime"
 	"testing"
 
@@ -24,8 +26,13 @@ import (
 	imagespec "github.com/opencontainers/image-spec/specs-go/v1"
 	runtimespec "github.com/opencontainers/runtime-spec/specs-go"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	runtime "k8s.io/cri-api/pkg/apis/runtime/v1"
 
+	containerd "github.com/containerd/containerd/v2/client"
+	"github.com/containerd/containerd/v2/core/images"
+	"github.com/containerd/containerd/v2/internal/cri/server/podsandbox/types"
+	imagestore "github.com/containerd/containerd/v2/internal/cri/store/image"
 	sandboxstore "github.com/containerd/containerd/v2/internal/cri/store/sandbox"
 	"github.com/containerd/containerd/v2/pkg/testutil"
 )
@@ -33,6 +40,44 @@ import (
 func TestEmpty(t *testing.T) {
 	// NOTE: It's used to register -test.root for all platforms.
 	testutil.RequiresRoot(t)
+}
+
+func TestStartUsesResolvedSandboxImageReferences(t *testing.T) {
+	const pinnedRef = "example.com/pause:test"
+	const resolvedRef = "example.com/pause:resolved"
+	controller := newControllerService()
+	controller.imageConfig.PinnedImages = map[string]string{"sandbox": pinnedRef}
+	controller.imageService = sandboxImageResolver(func(ref string) (imagestore.Image, error) {
+		require.Equal(t, pinnedRef, ref)
+		return imagestore.Image{ID: "resolved-config", References: []string{resolvedRef}}, nil
+	})
+	stop := errors.New("stop after reopening the resolved reference")
+	client, err := containerd.New("", containerd.WithServices(containerd.WithImageStore(
+		&sandboxImageStore{get: func(name string) (images.Image, error) {
+			require.Equal(t, resolvedRef, name)
+			return images.Image{}, stop
+		}},
+	)))
+	require.NoError(t, err)
+	controller.client = client
+	sb := types.NewPodSandbox("test-sandbox", sandboxstore.Status{})
+	require.NoError(t, controller.store.Save(sb))
+
+	_, err = controller.Start(t.Context(), sb.ID)
+	require.ErrorIs(t, err, stop)
+}
+
+type sandboxImageResolver func(string) (imagestore.Image, error)
+
+func (f sandboxImageResolver) LocalResolve(ref string) (imagestore.Image, error) { return f(ref) }
+
+type sandboxImageStore struct {
+	images.Store
+	get func(string) (images.Image, error)
+}
+
+func (s *sandboxImageStore) Get(_ context.Context, name string) (images.Image, error) {
+	return s.get(name)
 }
 
 func TestSandboxContainerSpec(t *testing.T) {

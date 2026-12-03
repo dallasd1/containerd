@@ -65,7 +65,10 @@ func unpackImage(ctx context.Context, client *containerd.Client, i containerd.Im
 	}
 	defer done(ctx)
 
-	matcher := platforms.Default()
+	matcher := i.Platform()
+	if matcher == nil {
+		matcher = platforms.Default()
+	}
 
 	capabilities, err := client.GetSnapshotterCapabilities(ctx, snapshotter)
 	if err != nil {

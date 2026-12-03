@@ -61,6 +61,105 @@ func (c *platformImageClient) GetImageWithPlatform(ctx context.Context, ref stri
 	return containerd.NewImageWithPlatform(c.Client, i, platform), nil
 }
 
+// ResolveImageForConfig reopens the manifest for an already resolved CRI config
+// ID. It does not change the persisted image target.
+func ResolveImageForConfig(ctx context.Context, client *containerd.Client, image imagestore.Image) (containerd.Image, error) {
+	if len(image.References) == 0 {
+		return nil, fmt.Errorf("invalid image with no reference %q", image.ID)
+	}
+	var lastErr error
+	for _, ref := range image.References {
+		record, err := client.ImageService().Get(ctx, ref)
+		if err == nil {
+			var selected containerd.Image
+			selected, err = imageForConfig(ctx, client, record, image.ID)
+			if err == nil {
+				return selected, nil
+			}
+		}
+		if !errdefs.IsNotFound(err) {
+			return nil, err
+		}
+		lastErr = err
+	}
+	return nil, lastErr
+}
+
+func imageForConfig(ctx context.Context, client *containerd.Client, record images.Image, configID string) (containerd.Image, error) {
+	matcher, err := imagePlatformFromLabels(record.Labels)
+	if err != nil {
+		return nil, fmt.Errorf("get platform for image %q: %w", record.Name, err)
+	}
+	if matcher == nil {
+		matcher = containerd.NewImage(client, record).Platform()
+	}
+	cs := client.ContentStore()
+	var manifest imagespec.Descriptor
+	var complete bool
+	handler := images.HandlerFunc(func(ctx context.Context, desc imagespec.Descriptor) ([]imagespec.Descriptor, error) {
+		if complete {
+			return nil, nil
+		}
+		if images.IsManifestType(desc.MediaType) {
+			config, err := images.Config(ctx, cs, desc, nil)
+			if err != nil {
+				if desc.Digest != record.Target.Digest && errdefs.IsNotFound(err) {
+					return nil, nil
+				}
+				return nil, err
+			}
+			if config.Digest.String() != configID {
+				return nil, nil
+			}
+			if desc.Digest == record.Target.Digest {
+				manifest, complete = desc, true
+				return nil, nil
+			}
+			if desc.Platform == nil {
+				platform, err := images.ConfigPlatform(ctx, cs, config)
+				if err != nil {
+					if errdefs.IsNotFound(err) {
+						return nil, nil
+					}
+					return nil, err
+				}
+				if !matcher.Match(platform) {
+					return nil, nil
+				}
+			}
+			if manifest.Digest == "" {
+				manifest = desc
+			}
+			// Prefer a complete manifest when multiple encodings share the config.
+			_, _, _, missing, err := images.Check(ctx, cs, desc, nil)
+			if err != nil {
+				return nil, err
+			}
+			if len(missing) == 0 {
+				manifest, complete = desc, true
+			}
+			return nil, nil
+		}
+		if !images.IsIndexType(desc.MediaType) {
+			return nil, nil
+		}
+		children, err := images.Children(ctx, cs, desc)
+		if desc.Digest != record.Target.Digest && errdefs.IsNotFound(err) {
+			return nil, nil
+		}
+		return children, err
+	})
+	handler = images.LimitManifests(images.FilterPlatforms(handler, matcher), matcher, 0)
+	if err := images.Walk(ctx, handler, record.Target); err != nil {
+		return nil, err
+	}
+	if manifest.Digest == "" {
+		return nil, fmt.Errorf("image %q has no matching manifest for config %q: %w", record.Name, configID, errdefs.ErrNotFound)
+	}
+	record.Target = manifest
+	return containerd.NewImageWithPlatform(client, record, platforms.All), nil
+}
+
 type ImagePlatform struct {
 	Snapshotter string
 	// Platform is nil when no platform is explicitly configured.
