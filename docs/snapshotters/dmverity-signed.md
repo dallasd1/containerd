@@ -129,3 +129,20 @@ When an IPE policy is active in audit mode, an eligible kernel signature
 rejection can retry with block integrity verification only. The retry requires
 successful cleanup of the first mapper. It does not verify signer trust;
 missing kernel support and block verification errors still stop the mount.
+
+## Mapper lifetime and crash recovery
+
+Ordinary EROFS dm-verity mounts can share a mapper named by snapshot ID.
+Each new signed-layer activation instead creates a private mapper so the
+kernel checks the signature rather than reusing a mapper with the same root
+hash. Strict activation must not reuse an integrity-only audit mapper.
+
+If containerd crashes after creating a mapper but before mounting it, there
+is no mount to look up. To recover, containerd records the mapper UUID in
+`.signed-verity-uuid` in the mount target directory before creating the
+mapper. Cleanup can then remove the orphan by UUID. Ordinary dm-verity keeps
+its existing name-based cleanup.
+
+The mount manager deletes the record with the activation directory after
+successful teardown. If unmounting or mapper removal fails, it keeps the
+record so garbage collection can retry.

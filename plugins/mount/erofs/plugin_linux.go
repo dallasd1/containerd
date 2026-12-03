@@ -256,7 +256,23 @@ func (h *erofsMountHandler) Unmount(ctx context.Context, path string) error {
 
 	err = mount.Unmount(path, 0)
 
-	if deviceName != "" {
+	signed := strings.HasPrefix(deviceName, signedMapperPrefix)
+	// A pre-mount crash leaves no device name, so check the record even then.
+	if err == nil || os.IsNotExist(err) {
+		id, recordErr := readSignedMapperUUID(path)
+		if recordErr != nil {
+			return recordErr
+		}
+		if id != "" {
+			// Leave the record for the manager to remove after successful cleanup.
+			return dmverity.CloseSignedMapper(id)
+		}
+		if signed {
+			return fmt.Errorf("missing ownership record for signed EROFS device %q", deviceName)
+		}
+	}
+
+	if deviceName != "" && !signed {
 		log.G(ctx).WithFields(log.Fields{
 			"mount-point": path,
 			"device":      deviceName,

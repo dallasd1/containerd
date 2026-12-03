@@ -66,10 +66,12 @@ func TestSignedTargetExplicitOptions(t *testing.T) {
 }
 
 func TestOpenSignedRequiresSignatureAndName(t *testing.T) {
-	_, err := OpenSigned("", "test-sig", "", DmverityOptions{}, nil)
+	_, err := OpenSigned("", "test-sig", "", "", DmverityOptions{}, nil)
 	require.ErrorContains(t, err, "requires a signature")
-	_, err = OpenSigned("", "", "", DmverityOptions{}, []byte{1})
+	_, err = OpenSigned("", "", "", "", DmverityOptions{}, []byte{1})
 	require.ErrorContains(t, err, "invalid signed dm-verity mapper name")
+	_, err = OpenIntegrity("", "test-sig", "", "", DmverityOptions{})
+	require.ErrorContains(t, err, "requires a mapper UUID")
 }
 
 func TestSignedTableLoadRejection(t *testing.T) {
