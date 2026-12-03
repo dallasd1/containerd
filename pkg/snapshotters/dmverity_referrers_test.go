@@ -1014,8 +1014,14 @@ func TestConflictingReferrerPreservesCachedSignedIdentity(t *testing.T) {
 	ctx := t.Context()
 	store := imagetest.NewContentStore(ctx, t)
 	layer := store.Blob(ocispec.MediaTypeImageLayer, []byte("layer")).Descriptor
+	diffID := digest.FromString("chain")
+	config := store.JSONObject(ocispec.MediaTypeImageConfig, ocispec.Image{
+		Platform: platforms.DefaultSpec(),
+		RootFS:   ocispec.RootFS{Type: "layers", DiffIDs: []digest.Digest{diffID}},
+	})
 	subject := store.JSONObject(ocispec.MediaTypeImageManifest, ocispec.Manifest{
 		MediaType: ocispec.MediaTypeImageManifest,
+		Config:    config.Descriptor,
 		Layers:    []ocispec.Descriptor{layer},
 	}).Descriptor
 	first := addTestDmverityReferrer(t, store, subject, layer.Digest, "first")
@@ -1039,7 +1045,7 @@ func TestConflictingReferrerPreservesCachedSignedIdentity(t *testing.T) {
 
 	cached, err := AppendCachedSignatureHandlerWrapper(store.Store)(base).Handle(ctx, subject)
 	require.NoError(t, err)
-	preparation, err := PrepareDmverityLayer(ctx, cached[0], digest.FromString("chain").String(), "")
+	preparation, err := PrepareDmverityLayer(ctx, cached[0], diffID.String(), "")
 	require.NoError(t, err)
 	require.NoError(t, preparation.ValidateExisting(snapshots.Info{Labels: committed}))
 	originalKey := preparation.Key
@@ -1048,8 +1054,10 @@ func TestConflictingReferrerPreservesCachedSignedIdentity(t *testing.T) {
 	overlap := addTestDmverityReferrerWithRoot(t, store, subject, layer.Digest, "overlapping-signature", digest.FromString("root-first").Encoded())
 	publish := stageTestDmverityRotation(t, ctx, store.Store, base, subject, replacement)
 	publishOverlap := stageTestDmverityRotation(t, ctx, store.Store, base, subject, overlap)
+	publishDuplicate := stageTestDmverityRotation(t, ctx, store.Store, base, subject, replacement)
 	require.NoError(t, publish(ctx))
-	require.NoError(t, publishOverlap(ctx))
+	require.ErrorIs(t, publishOverlap(ctx), errdefs.ErrAborted)
+	require.NoError(t, publishDuplicate(ctx))
 	info, err = store.Store.Info(ctx, subject.Digest)
 	require.NoError(t, err)
 	require.Equal(t, replacement.Digest.String(), info.Labels[dmverityBundleContentLabel], "an overlapping pull must not overwrite the published selection")
@@ -1057,12 +1065,15 @@ func TestConflictingReferrerPreservesCachedSignedIdentity(t *testing.T) {
 	require.NoError(t, err)
 	replacedLabels, err := DmveritySnapshotLabels(cached[0])
 	require.NoError(t, err)
-	require.NotEqual(t, committed[dmverityReferrerSignatureDigestLabel], replacedLabels[dmverityReferrerSignatureDigestLabel])
-	preparation, err = PrepareDmverityLayer(ctx, cached[0], digest.FromString("chain").String(), "")
+	require.Equal(t, digest.FromString("new-signature-sig").String(), replacedLabels[dmverityReferrerSignatureDigestLabel])
+	preparation, err = PrepareDmverityLayer(ctx, cached[0], diffID.String(), "")
 	require.NoError(t, err)
 	require.NotEqual(t, originalKey, preparation.Key)
 	require.ErrorContains(t, preparation.ValidateExisting(snapshots.Info{Labels: committed}), "different signed dm-verity signature digest")
 	require.NoError(t, preparation.ValidateExisting(snapshots.Info{Labels: replacedLabels}))
+	cachedKey, err := LookupDmverityImageSnapshotKey(ctx, store.Store, subject, platforms.Default())
+	require.NoError(t, err)
+	require.Equal(t, preparation.Key, cachedKey)
 
 	target, err := ParseDmverityTarget(cached[0].Annotations[TargetLayerDmverityLabel])
 	require.NoError(t, err)

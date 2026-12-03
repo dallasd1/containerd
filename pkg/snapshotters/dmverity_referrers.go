@@ -586,8 +586,15 @@ func (h *dmverityHandler) publishRotation(ctx context.Context, rotation dmverity
 		return err
 	}
 	current, _, _, err := parseDmverityObservation(info)
-	if err != nil || current != rotation.previous {
+	if err != nil {
 		return err
+	}
+	if current == rotation.candidate {
+		return nil
+	}
+	if current != rotation.previous {
+		return fmt.Errorf("dm-verity selection changed from %s to %s before publishing %s: %w",
+			rotation.previous, current, rotation.candidate, errdefs.ErrAborted)
 	}
 	if err := ctx.Err(); err != nil {
 		return err
