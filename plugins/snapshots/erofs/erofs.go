@@ -32,6 +32,7 @@ import (
 	"github.com/containerd/containerd/v2/core/snapshots"
 	"github.com/containerd/containerd/v2/core/snapshots/storage"
 	"github.com/containerd/containerd/v2/internal/dmverity"
+	"github.com/containerd/containerd/v2/internal/erofssigned"
 	"github.com/containerd/containerd/v2/internal/fsverity"
 	"github.com/containerd/containerd/v2/internal/userns"
 )
@@ -266,6 +267,10 @@ func (s *snapshotter) mountFsMeta(snap storage.Snapshot, id int) (mount.Mount, b
 	}
 	for j := len(snap.ParentIDs) - 1; j >= id; j-- {
 		path := s.layerBlobPath(snap.ParentIDs[j])
+		// Signed lowers need individual verified mounts, not a merged fsmeta.
+		if e, err := erofssigned.InspectLayout(path); err != nil || e != nil {
+			return mount.Mount{}, false
+		}
 		m.Options = append(m.Options, "device="+path)
 	}
 	return m, true
@@ -314,6 +319,13 @@ func (s *snapshotter) applyDmverityPolicy(layerBlob string) (string, error) {
 func (s *snapshotter) createErofsMount(layerBlob string) (mount.Mount, error) {
 	options := []string{"ro", "loop"}
 
+	if envelope, err := s.inspectSignedLayer(layerBlob); err != nil {
+		return mount.Mount{}, err
+	} else if envelope != nil {
+		options = append(options, erofssigned.MountOption)
+		return mount.Mount{Type: "erofs", Source: layerBlob, Options: options}, nil
+	}
+
 	if dmverityOpt, err := s.applyDmverityPolicy(layerBlob); err != nil {
 		return mount.Mount{}, err
 	} else if dmverityOpt != "" {
@@ -325,6 +337,17 @@ func (s *snapshotter) createErofsMount(layerBlob string) (mount.Mount, error) {
 		Type:    "erofs",
 		Options: options,
 	}, nil
+}
+
+func (s *snapshotter) inspectSignedLayer(blob string) (*erofssigned.Envelope, error) {
+	e, err := erofssigned.InspectLayout(blob)
+	if err != nil || e == nil {
+		return nil, err
+	}
+	if s.dmverityMode == "off" {
+		return nil, fmt.Errorf("signed EROFS requires dm-verity; dmverity_mode is off")
+	}
+	return e, nil
 }
 
 func (s *snapshotter) mounts(snap storage.Snapshot, info snapshots.Info) ([]mount.Mount, error) {

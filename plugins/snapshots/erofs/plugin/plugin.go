@@ -19,6 +19,7 @@ package plugin
 import (
 	"errors"
 	"fmt"
+	"runtime"
 
 	"github.com/containerd/platforms"
 	"github.com/containerd/plugin"
@@ -58,16 +59,17 @@ type Config struct {
 	DmverityMode string `toml:"dmverity_mode"`
 }
 
-// snapshotterPlatforms returns the platforms this snapshotter advertises: the
-// default platform, plus the "erofs" OS feature platform (see the EROFS image
-// layer format specification, https://github.com/erofs/erofs-image-spec) so
-// that clients pulling with --snapshotter erofs prefer the native EROFS image
-// variant when one is available in a multi-platform index.
-func snapshotterPlatforms() []ocispec.Platform {
+// Advertise signed EROFS only when the snapshotter can mount it.
+func snapshotterPlatforms(dmverityMode string) []ocispec.Platform {
 	erofsPlatform := platforms.DefaultSpec()
 	result := []ocispec.Platform{erofsPlatform}
 	erofsPlatform.OSFeatures = []string{"erofs"}
-	return append(result, erofsPlatform)
+	result = append(result, erofsPlatform)
+	if runtime.GOOS == "linux" && dmverityMode != "off" {
+		erofsPlatform.OSFeatures = []string{"erofs-signed"}
+		result = append(result, erofsPlatform)
+	}
+	return result
 }
 
 func init() {
@@ -76,12 +78,11 @@ func init() {
 		ID:     "erofs",
 		Config: &Config{},
 		InitFn: func(ic *plugin.InitContext) (any, error) {
-			ic.Meta.Platforms = append(ic.Meta.Platforms, snapshotterPlatforms()...)
-
 			config, ok := ic.Config.(*Config)
 			if !ok {
 				return nil, errors.New("invalid erofs configuration")
 			}
+			ic.Meta.Platforms = append(ic.Meta.Platforms, snapshotterPlatforms(config.DmverityMode)...)
 
 			var opts []erofs.Opt
 			root := ic.Properties[plugins.PropertyRootDir]

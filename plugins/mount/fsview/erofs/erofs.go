@@ -25,6 +25,7 @@ import (
 	"strings"
 
 	"github.com/containerd/containerd/v2/core/mount"
+	"github.com/containerd/containerd/v2/internal/erofssigned"
 	"github.com/containerd/containerd/v2/internal/fsview"
 	"github.com/containerd/errdefs"
 	"github.com/erofs/go-erofs"
@@ -40,6 +41,26 @@ func init() {
 
 func handleMount(m mount.Mount) (fsview.View, error) {
 	if m.Type != "erofs" {
+		return nil, errdefs.ErrNotImplemented
+	}
+	for _, opt := range m.Options {
+		// Honor the signed mount requirement even if the envelope is missing.
+		if opt == erofssigned.MountOption {
+			return nil, errdefs.ErrNotImplemented
+		}
+		if source, ok := strings.CutPrefix(opt, "device="); ok && source != "" {
+			// A merged fsmeta must not read a signed extra device as a raw blob.
+			if e, err := erofssigned.InspectLayout(source); err != nil {
+				return nil, err
+			} else if e != nil {
+				return nil, errdefs.ErrNotImplemented
+			}
+		}
+	}
+	// Require a verified mount for a signed source even without the mount option.
+	if e, err := erofssigned.InspectLayout(m.Source); err != nil {
+		return nil, err
+	} else if e != nil {
 		return nil, errdefs.ErrNotImplemented
 	}
 

@@ -18,6 +18,7 @@ package plugin
 
 import (
 	"fmt"
+	"runtime"
 
 	"github.com/containerd/platforms"
 	"github.com/containerd/plugin"
@@ -42,6 +43,10 @@ type Config struct {
 	// EnableDmverity enables dm-verity formatting for EROFS layers
 	// Linux only
 	EnableDmverity bool `toml:"enable_dmverity"`
+
+	// EnableSignedDmverityErofs enables native EROFS layers with embedded dm-verity signatures.
+	// Linux only
+	EnableSignedDmverityErofs bool `toml:"signed_dmverity_erofs"`
 }
 
 func init() {
@@ -94,6 +99,13 @@ func init() {
 					return nil, fmt.Errorf("dm-verity is not supported on this system (dm_verity module not loaded): %w", plugin.ErrSkipPlugin)
 				}
 				opts = append(opts, erofs.WithDmverity())
+			}
+
+			if config.EnableSignedDmverityErofs {
+				if runtime.GOOS != "linux" {
+					return nil, fmt.Errorf("signed native EROFS requires Linux")
+				}
+				opts = append(opts, erofs.WithSignedDmverity())
 			}
 
 			return erofs.NewErofsDiffer(cs, opts...), nil

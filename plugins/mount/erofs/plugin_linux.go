@@ -54,6 +54,17 @@ func (h *erofsMountHandler) Mount(ctx context.Context, m mount.Mount, mp string,
 		return mount.ActiveMount{}, errdefs.ErrNotImplemented
 	}
 
+	envelope, err := inspectSignedMount(m)
+	if err != nil {
+		return mount.ActiveMount{}, err
+	}
+	if envelope != nil {
+		if err := os.MkdirAll(mp, 0700); err != nil {
+			return mount.ActiveMount{}, err
+		}
+		return mountSigned(m, mp, envelope)
+	}
+
 	var dmverityDevice string
 	defer func() {
 		if retErr == nil || dmverityDevice == "" {
@@ -105,7 +116,7 @@ func (h *erofsMountHandler) Mount(ctx context.Context, m mount.Mount, mp string,
 		return mount.ActiveMount{}, err
 	}
 
-	err := error(unix.ENOTBLK)
+	err = unix.ENOTBLK
 	if !forceloop {
 		// Try to use file-backed mount feature if available (Linux 6.12+) first
 		err = doMount(m, mp)
