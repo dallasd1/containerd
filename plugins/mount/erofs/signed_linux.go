@@ -15,6 +15,8 @@ import (
 	"github.com/containerd/containerd/v2/core/mount"
 	"github.com/containerd/containerd/v2/internal/dmverity"
 	"github.com/containerd/containerd/v2/internal/erofssigned"
+	"github.com/containerd/containerd/v2/internal/ipe"
+	"github.com/containerd/log"
 	"github.com/google/uuid"
 	"golang.org/x/sys/unix"
 )
@@ -58,12 +60,11 @@ func inspectSignedMount(m mount.Mount) (*erofssigned.Envelope, error) {
 	return envelope, nil
 }
 
-// mountSigned activates a signature-verified dm-verity mapper, checks the
-// EROFS superblock through it, and mounts the mapper read-only.
+// mountSigned attempts signature verification before considering IPE audit fallback.
 func mountSigned(m mount.Mount, mp string, e *erofssigned.Envelope) (_ mount.ActiveMount, retErr error) {
 	// The containerd-erofs- prefix enables normal unmount cleanup. The UUID
 	// keeps each signed activation on a fresh mapper.
-	name := signedMapperPrefix + uuid.NewString()
+	mapperName := signedMapperPrefix + uuid.NewString()
 	verityOpts := dmverity.DmverityOptions{
 		NoSuperblock:  true,
 		DataBlocks:    uint64(e.HashOffset) / uint64(e.DataBlockSize),
@@ -72,17 +73,27 @@ func mountSigned(m mount.Mount, mp string, e *erofssigned.Envelope) (_ mount.Act
 		HashBlockSize: e.HashBlockSize,
 		Salt:          hex.EncodeToString(e.Salt),
 	}
-	dev, err := dmverity.OpenSigned(m.Source, name, e.RootHash, verityOpts, e.Signature)
+	expectedDeviceNumber, err := dmverity.OpenSigned(m.Source, mapperName, e.RootHash, verityOpts, e.Signature)
+	var signatureRejection error
 	if err != nil {
-		return mount.ActiveMount{}, err
+		// Retry without the signature only after a signature rejection in IPE audit mode.
+		if !dmverity.IsSignatureRejection(err) || !ipe.InAuditMode() {
+			return mount.ActiveMount{}, err
+		}
+		signatureRejection = err
+		mapperName = signedMapperPrefix + "audit-" + uuid.NewString()
+		expectedDeviceNumber, err = dmverity.OpenIntegrity(m.Source, mapperName, e.RootHash, verityOpts)
+		if err != nil {
+			return mount.ActiveMount{}, errors.Join(signatureRejection, fmt.Errorf("activate audit-only EROFS integrity mapper: %w", err))
+		}
 	}
 	defer func() {
 		if retErr != nil {
-			retErr = errors.Join(retErr, dmverity.CloseSigned(name))
+			retErr = errors.Join(retErr, signatureRejection, dmverity.CloseSigned(mapperName))
 		}
 	}()
-	device := dmverity.DevicePath(name)
-	verified, err := openMapperDevice(device, dev)
+	mapperPath := dmverity.DevicePath(mapperName)
+	verified, err := openMapperDevice(mapperPath, expectedDeviceNumber)
 	if err != nil {
 		return mount.ActiveMount{}, err
 	}
@@ -90,21 +101,24 @@ func mountSigned(m mount.Mount, mp string, e *erofssigned.Envelope) (_ mount.Act
 	if err := e.VerifySuperblock(verified); err != nil {
 		return mount.ActiveMount{}, err
 	}
-	verifiedMount := mount.Mount{Type: "erofs", Source: device, Options: []string{"ro"}}
+	verifiedMount := mount.Mount{Type: "erofs", Source: mapperPath, Options: []string{"ro"}}
 	if err := doMount(verifiedMount, mp); err != nil {
 		return mount.ActiveMount{}, err
 	}
 	t := time.Now()
+	if signatureRejection != nil {
+		log.L.WithError(signatureRejection).WithField("source", m.Source).Warn("mounted signed EROFS for IPE audit without signer trust")
+	}
 	return mount.ActiveMount{Mount: verifiedMount, MountPoint: mp, MountedAt: &t}, nil
 }
 
 // openMapperDevice waits for the device node and checks that the opened file
 // is a block device with the number returned by mapper activation.
-func openMapperDevice(path string, dev uint64) (*os.File, error) {
-	if err := waitForDevice(path); err != nil {
+func openMapperDevice(mapperPath string, expectedDeviceNumber uint64) (*os.File, error) {
+	if err := waitForDevice(mapperPath); err != nil {
 		return nil, err
 	}
-	f, err := os.Open(path)
+	f, err := os.Open(mapperPath)
 	if err != nil {
 		return nil, err
 	}
@@ -113,9 +127,9 @@ func openMapperDevice(path string, dev uint64) (*os.File, error) {
 		f.Close()
 		return nil, err
 	}
-	if st.Mode&unix.S_IFMT != unix.S_IFBLK || uint64(st.Rdev) != dev { //nolint:unconvert // Rdev is uint32 on Linux MIPS.
+	if st.Mode&unix.S_IFMT != unix.S_IFBLK || uint64(st.Rdev) != expectedDeviceNumber { //nolint:unconvert // Rdev is uint32 on Linux MIPS.
 		f.Close()
-		return nil, fmt.Errorf("signed EROFS: %s is not the activated device", path)
+		return nil, fmt.Errorf("signed EROFS: %s is not the activated device", mapperPath)
 	}
 	return f, nil
 }

@@ -55,6 +55,23 @@ func OpenSigned(source, name, rootHash string, opts DmverityOptions, signature [
 	return r.dev, r.err
 }
 
+// OpenIntegrity activates the same read-only verity mapping without signer
+// verification. This is only for the IPE audit fallback.
+func OpenIntegrity(source, name, rootHash string, opts DmverityOptions) (uint64, error) {
+	return openNativeMapper(source, name, "", rootHash, opts)
+}
+
+// signatureRejection preserves the kernel error; only an unjoined rejection permits an audit retry.
+type signatureRejection struct{ error }
+
+func (e signatureRejection) Unwrap() error { return e.error }
+
+// IsSignatureRejection reports a signature rejection without a secondary error.
+func IsSignatureRejection(err error) bool {
+	_, ok := err.(signatureRejection)
+	return ok
+}
+
 // openNativeMapper activates dm-verity over one read-only loop device shared
 // by the filesystem data and hash tree.
 func openNativeMapper(source, name, signatureKey, rootHash string, opts DmverityOptions) (_ uint64, retErr error) {
@@ -77,7 +94,7 @@ func openNativeMapper(source, name, signatureKey, rootHash string, opts Dmverity
 		return 0, err
 	}
 	defer control.Close()
-	return activateSignedMapper(control, name, target)
+	return activateSignedMapper(control, name, target, signatureKey != "")
 }
 
 // signedTarget builds the verity table from explicit parameters and the key
@@ -122,7 +139,7 @@ func signedTarget(loop, key, rootHash string, opts DmverityOptions) (dm.Target, 
 
 // activateSignedMapper loads and resumes a fresh mapper, rolling back on
 // failure only if this call created the mapper.
-func activateSignedMapper(control *dm.Control, name string, target dm.Target) (_ uint64, retErr error) {
+func activateSignedMapper(control *dm.Control, name string, target dm.Target, signed bool) (_ uint64, retErr error) {
 	dev, err := control.CreateDevice(name)
 	if err != nil {
 		// In particular, do not remove or reuse someone else's device on EEXIST.
@@ -136,12 +153,20 @@ func activateSignedMapper(control *dm.Control, name string, target dm.Target) (_
 		}
 	}()
 	if err := control.LoadTable(name, []dm.Target{target}); err != nil {
-		return 0, fmt.Errorf("load native verity table: %w", err)
+		return 0, tableLoadError(err, signed)
 	}
 	if err := control.SuspendDevice(name, false); err != nil {
 		return 0, fmt.Errorf("resume native verity table: %w", err)
 	}
 	return dev, nil
+}
+
+func tableLoadError(err error, signed bool) error {
+	wrapped := fmt.Errorf("load native verity table: %w", err)
+	if signed && (errors.Is(err, unix.ENOKEY) || errors.Is(err, unix.EKEYREJECTED) || errors.Is(err, unix.EBADMSG)) {
+		return signatureRejection{wrapped}
+	}
+	return wrapped
 }
 
 // CloseSigned removes an owned signed mapper even if no device node appeared.
